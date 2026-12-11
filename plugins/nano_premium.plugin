@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.9"
+__version__ = "1.0.10"
 __min_version__ = "11.12.0"
 
 import re
@@ -676,10 +676,8 @@ def decode_to_pcm16k(path):
         data = data[:-1]
     samples = array("h")
     samples.frombytes(data)
-    if rate in (48000, 32000) or rate % 16000 == 0 and rate > 16000:
-        step = rate // 16000
-        samples = samples[::step]
-        rate = 16000
+    # Keep the native sample rate: naive decimation without a low-pass filter aliases
+    # Opus high frequencies into the speech band and hurts recognition badly.
     return samples.tobytes(), rate
 
 
