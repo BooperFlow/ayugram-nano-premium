@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 __min_version__ = "11.12.0"
 
 import re
@@ -739,6 +739,7 @@ class OnDeviceStt:
                         s = str(res.get(0)).strip()
                         if s:
                             state["segments"].append(s)
+                        log("stt result #%d: %d chars" % (len(state["segments"]), len(s)))
                 except Exception:
                     log(traceback.format_exc())
 
@@ -1199,6 +1200,8 @@ class NanoPremiumPlugin(BasePlugin):
              self._menu_reply),
             (MenuItemType.MESSAGE_CONTEXT_MENU, "nano_summary", "Кратко (Nano)", "msg_summarize",
              self._menu_summary),
+            (MenuItemType.MESSAGE_CONTEXT_MENU, "nano_transcribe", "Расшифровать (Nano)", "msg_voice_unmuted",
+             self._menu_transcribe),
         ]
         for menu_type, item_id, text, icon, cb in items:
             try:
@@ -1275,6 +1278,35 @@ class NanoPremiumPlugin(BasePlugin):
             except Exception as e:
                 log(traceback.format_exc())
                 show_bulletin("Gemini Nano: %s" % e, error=True)
+        run_bg(work)
+
+    def _menu_transcribe(self, context):
+        mo = self._ctx_message(context)
+        if mo is None:
+            return
+        path = ""
+        try:
+            path = str(jclass("com.exteragram.messenger.utils.chats.ChatUtils").getInstance()
+                       .getPathToMessage(mo) or "")
+        except Exception:
+            log(traceback.format_exc())
+        import os
+        if not path or not os.path.exists(path):
+            show_bulletin("Сначала скачайте файл (нажмите на него)")
+            return
+        show_bulletin("Распознаю речь…")
+
+        def work():
+            try:
+                t0 = time.time()
+                pcm, rate = decode_to_pcm16k(path)
+                seconds = len(pcm) / 2.0 / rate
+                text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+                log("menu transcribe: %.1fs audio -> %d chars in %.1fs" % (seconds, len(text), time.time() - t0))
+                show_text_dialog("Расшифровка", text or "Речь не распознана")
+            except Exception as e:
+                log(traceback.format_exc())
+                show_bulletin("Расшифровка: %s" % e, error=True)
         run_bg(work)
 
     def _menu_summary(self, context):
