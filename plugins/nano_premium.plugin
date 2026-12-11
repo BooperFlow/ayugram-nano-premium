@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 __min_version__ = "11.12.0"
 
 import re
@@ -1295,17 +1295,29 @@ class NanoPremiumPlugin(BasePlugin):
                 log(traceback.format_exc())
 
     @staticmethod
-    def _ctx_fragment(context):
-        f = None
-        if isinstance(context, dict):
-            f = context.get("fragment")
-        return f or get_last_fragment()
-
-    @staticmethod
-    def _ctx_message(context):
-        if isinstance(context, dict):
-            return context.get("message")
+    def _ctx_get(context, *keys):
+        for key in keys:
+            try:
+                v = context.get(key)
+            except Exception:
+                v = getattr(context, key, None)
+            if v is not None:
+                return v
         return None
+
+    def _ctx_fragment(self, context):
+        return self._ctx_get(context, "fragment", "chatActivity") or get_last_fragment()
+
+    def _ctx_message(self, context):
+        try:
+            keys = list(context.keys()) if hasattr(context, "keys") else list(context.keySet().toArray())
+        except Exception:
+            keys = type(context).__name__
+        log("menu context: %s" % (keys,))
+        mo = self._ctx_get(context, "message", "messageObject", "selectedObject")
+        if mo is None:
+            show_bulletin("Не удалось получить сообщение")
+        return mo
 
     def _enter_view(self, fragment):
         try:
