@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.8"
+__version__ = "1.0.9"
 __min_version__ = "11.12.0"
 
 import re
@@ -747,7 +747,8 @@ def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
     return result
 
 
-STT_FEED_SPEED = 4.0   # how many times faster than real time audio is fed to the recognizer
+STT_SPEEDS = [("1× — максимум точности", 1.0), ("2× — баланс", 2.0), ("3×", 3.0), ("4×", 4.0), ("6× — быстро", 6.0)]
+STT_FEED_SPEED = 2.0   # how many times faster than real time audio is fed to the recognizer
 
 
 def feed_pcm(write_pfd, pcm, rate, speed, state):
@@ -777,8 +778,9 @@ def feed_pcm(write_pfd, pcm, rate, speed, state):
 class OnDeviceStt:
     """Runs android.speech.SpeechRecognizer over a PCM file and returns text."""
 
-    def __init__(self, language):
+    def __init__(self, language, speed=STT_FEED_SPEED):
         self.language = language
+        self.speed = speed
 
     def transcribe(self, pcm, rate, timeout):
         """Recognize long audio: squeeze pauses, cut into <=20 s chunks, recognize each."""
@@ -856,6 +858,7 @@ class OnDeviceStt:
                 done.set()
 
             def onError(self, code):
+                log("stt: error %s after %d segment(s)" % (code, len(state["segments"])))
                 # 7 = NO_MATCH, 6 = SPEECH_TIMEOUT: finish with what we have.
                 if code in (6, 7) or state["segments"]:
                     done.set()
@@ -891,7 +894,7 @@ class OnDeviceStt:
                 read_end, write_end = PFD.createPipe()
                 pfd = read_end
                 state["pfd"] = pfd
-                run_bg(feed_pcm, write_end, pcm, rate, STT_FEED_SPEED, state)
+                run_bg(feed_pcm, write_end, pcm, rate, self.speed, state)
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, jint(1))
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, jint(2))  # PCM_16BIT
@@ -1098,6 +1101,8 @@ class NanoPremiumPlugin(BasePlugin):
                    icon="msg_voice_unmuted"),
             Selector(key="stt_lang", text="Язык речи", default=0,
                      items=[name for name, _ in STT_LANGS], icon="msg_language"),
+            Selector(key="stt_speed", text="Скорость распознавания", default=1,
+                     items=[name for name, _ in STT_SPEEDS], icon="msg_speed"),
             Switch(key="stt_ai_punct", text="Доработка текста Gemini Nano", default=True,
                    subtext="После STT Nano расставляет пунктуацию и абзацы. Если Nano недоступна — остаётся текст STT.",
                    icon="msg_photo_text_regular"),
@@ -1255,6 +1260,12 @@ class NanoPremiumPlugin(BasePlugin):
 
     # ---------------- transcription ----------------
 
+    def stt_speed(self):
+        try:
+            return float(STT_SPEEDS[int(self.get_setting("stt_speed", 1))][1])
+        except Exception:
+            return STT_FEED_SPEED
+
     def stt_language(self):
         idx = self.get_setting("stt_lang", 0)
         try:
@@ -1296,7 +1307,7 @@ class NanoPremiumPlugin(BasePlugin):
                 raise SttError("файл не загружен")
             pcm, rate = decode_to_pcm16k(path)
             seconds = len(pcm) / 2.0 / rate
-            text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+            text = OnDeviceStt(self.stt_language(), self.stt_speed()).transcribe(pcm, rate, timeout=60 + seconds * 2)
             text = self.polish_transcript(text)
             res = Transcribed()
             res.text = text or "…"
@@ -1436,7 +1447,7 @@ class NanoPremiumPlugin(BasePlugin):
                 t0 = time.time()
                 pcm, rate = decode_to_pcm16k(path)
                 seconds = len(pcm) / 2.0 / rate
-                text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+                text = OnDeviceStt(self.stt_language(), self.stt_speed()).transcribe(pcm, rate, timeout=60 + seconds * 2)
                 text = self.polish_transcript(text)
                 log("menu transcribe: %.1fs audio -> %d chars in %.1fs" % (seconds, len(text), time.time() - t0))
                 show_text_dialog("Расшифровка", text or "Речь не распознана")
