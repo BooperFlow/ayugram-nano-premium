@@ -35,3 +35,7 @@
 ## Обновление индекса
 
 После изменения плагина: `python3 tools/update_index.py` — пересчитает `sha256`/`size` в `extera-plugins.json`.
+
+## Для exDesktop (ПК)
+
+`desktop/telegraph_article.plugin` — статьи без Premium: редактор с предпросмотром, публикация на telegra.ph и отправка в чат карточкой с Instant View. Устанавливается в exDesktop из файла.

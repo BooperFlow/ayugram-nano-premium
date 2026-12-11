@@ -1,0 +1,537 @@
+"""
+Telegraph Article — articles without Telegram Premium.
+
+Telegram's own article messages (rich messages) are Premium-only on the server
+(RICH_MESSAGE_UNSUPPORTED otherwise). This plugin uses Telegraph, Telegram's free
+article platform: you write an article in an editor window, the plugin publishes it
+on telegra.ph and sends it to the chat. Recipients get a card with an Instant View
+button and read it as an article inside Telegram.
+
+Editor: title, author, Markdown text with toolbar, live preview, autosaved draft,
+re-editing of previously published articles.
+
+Network: only api.telegra.ph. Note: Telegraph pages are public for anyone with the link.
+"""
+
+__id__ = "telegraph_article"
+__name__ = "Telegraph Article"
+__description__ = "Статьи без Premium: редактор с предпросмотром, публикация на telegra.ph и отправка в чат карточкой с Instant View. Для exDesktop."
+__author__ = "BooperFlow"
+__version__ = "1.0.0"
+__min_version__ = "11.12.0"
+__category__ = "chats"
+__permissions__ = ["network", "messages.send"]
+
+import html
+import json
+import re
+import threading
+import traceback
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from ui.settings import Header, Input, Text, Divider
+
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:  # pragma: no cover
+    BulletinHelper = None
+
+try:
+    from client_utils import send_message
+except Exception:  # pragma: no cover
+    send_message = None
+
+API = "https://api.telegra.ph/"
+
+
+def toast(text, error=False):
+    try:
+        if BulletinHelper is None:
+            return
+        if error and hasattr(BulletinHelper, "show_error"):
+            BulletinHelper.show_error(text)
+        else:
+            BulletinHelper.show_info(text)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------ Markdown -> Telegraph nodes
+
+INLINE_RE = re.compile(
+    r"(\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\))")
+
+
+def inline_nodes(text):
+    out = []
+    pos = 0
+    for m in INLINE_RE.finditer(text):
+        if m.start() > pos:
+            out.append(text[pos:m.start()])
+        tok = m.group(0)
+        if tok.startswith("**") or tok.startswith("__"):
+            out.append({"tag": "strong", "children": inline_nodes(tok[2:-2])})
+        elif tok.startswith("~~"):
+            out.append({"tag": "s", "children": inline_nodes(tok[2:-2])})
+        elif tok.startswith("`"):
+            out.append({"tag": "code", "children": [tok[1:-1]]})
+        elif tok.startswith("["):
+            mm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+            out.append({"tag": "a", "attrs": {"href": mm.group(2)}, "children": inline_nodes(mm.group(1))})
+        else:
+            out.append({"tag": "em", "children": inline_nodes(tok[1:-1])})
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+def with_breaks(lines):
+    children = []
+    for i, line in enumerate(lines):
+        if i:
+            children.append({"tag": "br"})
+        children.extend(inline_nodes(line))
+    return children
+
+
+LIST_RE = re.compile(r"^\s*([-*•]|\d+[.)])\s+")
+IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\((https?://[^)\s]+)\)$")
+
+
+def markdown_to_nodes(md):
+    nodes = []
+    lines = md.replace("\r\n", "\n").split("\n")
+    para = []
+    i = 0
+
+    def flush():
+        if para:
+            nodes.append({"tag": "p", "children": with_breaks(para)})
+            del para[:]
+
+    while i < len(lines):
+        raw = lines[i]
+        line = raw.strip()
+        if not line:
+            flush()
+            i += 1
+            continue
+        if line.startswith("```"):
+            flush()
+            code = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code.append(lines[i])
+                i += 1
+            i += 1
+            nodes.append({"tag": "pre", "children": ["\n".join(code)]})
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if m:
+            flush()
+            tag = "h3" if len(m.group(1)) == 1 else "h4"
+            nodes.append({"tag": tag, "children": inline_nodes(m.group(2).strip())})
+            i += 1
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", line):
+            flush()
+            nodes.append({"tag": "hr"})
+            i += 1
+            continue
+        m = IMAGE_RE.match(line)
+        if m:
+            flush()
+            fig = [{"tag": "img", "attrs": {"src": m.group(2)}}]
+            if m.group(1):
+                fig.append({"tag": "figcaption", "children": [m.group(1)]})
+            nodes.append({"tag": "figure", "children": fig})
+            i += 1
+            continue
+        if line.startswith(">"):
+            flush()
+            quote = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                quote.append(lines[i].strip()[1:].strip())
+                i += 1
+            nodes.append({"tag": "blockquote", "children": with_breaks(quote)})
+            continue
+        if LIST_RE.match(raw):
+            flush()
+            ordered = bool(re.match(r"^\s*\d+[.)]\s+", raw))
+            items = []
+            while i < len(lines) and LIST_RE.match(lines[i]) and \
+                    bool(re.match(r"^\s*\d+[.)]\s+", lines[i])) == ordered:
+                items.append({"tag": "li", "children": inline_nodes(LIST_RE.sub("", lines[i], 1).strip())})
+                i += 1
+            nodes.append({"tag": "ol" if ordered else "ul", "children": items})
+            continue
+        para.append(line)
+        i += 1
+    flush()
+    return nodes
+
+
+def nodes_to_markdown(nodes):
+    """Telegraph content -> Markdown, for re-editing published articles."""
+    def inl(children):
+        out = []
+        for ch in children or []:
+            if isinstance(ch, str):
+                out.append(ch)
+                continue
+            tag = ch.get("tag")
+            inner = inl(ch.get("children"))
+            if tag in ("strong", "b"):
+                out.append("**%s**" % inner)
+            elif tag in ("em", "i"):
+                out.append("*%s*" % inner)
+            elif tag == "s":
+                out.append("~~%s~~" % inner)
+            elif tag == "code":
+                out.append("`%s`" % inner)
+            elif tag == "a":
+                out.append("[%s](%s)" % (inner, (ch.get("attrs") or {}).get("href", "")))
+            elif tag == "br":
+                out.append("\n")
+            else:
+                out.append(inner)
+        return "".join(out)
+
+    blocks = []
+    for n in nodes or []:
+        if isinstance(n, str):
+            blocks.append(n)
+            continue
+        tag = n.get("tag")
+        if tag == "h3":
+            blocks.append("# " + inl(n.get("children")))
+        elif tag == "h4":
+            blocks.append("## " + inl(n.get("children")))
+        elif tag == "hr":
+            blocks.append("---")
+        elif tag == "pre":
+            blocks.append("```\n" + inl(n.get("children")) + "\n```")
+        elif tag == "blockquote":
+            blocks.append("\n".join("> " + l for l in inl(n.get("children")).split("\n")))
+        elif tag in ("ul", "ol"):
+            rows = []
+            for k, li in enumerate(n.get("children") or []):
+                text = inl(li.get("children") if isinstance(li, dict) else [li])
+                rows.append(("%d. " % (k + 1) if tag == "ol" else "- ") + text)
+            blocks.append("\n".join(rows))
+        elif tag == "figure":
+            src, cap = "", ""
+            for ch in n.get("children") or []:
+                if isinstance(ch, dict) and ch.get("tag") == "img":
+                    src = (ch.get("attrs") or {}).get("src", "")
+                elif isinstance(ch, dict) and ch.get("tag") == "figcaption":
+                    cap = inl(ch.get("children"))
+            blocks.append("![%s](%s)" % (cap, src))
+        else:
+            blocks.append(inl(n.get("children")))
+    return "\n\n".join(b for b in blocks if b)
+
+
+def excerpt(nodes, limit=160):
+    def text_of(children):
+        out = []
+        for ch in children or []:
+            out.append(ch if isinstance(ch, str) else text_of(ch.get("children")))
+        return "".join(out)
+    for n in nodes:
+        if isinstance(n, dict) and n.get("tag") == "p":
+            t = re.sub(r"\s+", " ", text_of(n.get("children"))).strip()
+            if t:
+                return t if len(t) <= limit else t[:limit].rsplit(" ", 1)[0] + "…"
+    return ""
+
+
+# ------------------------------------------------------------ Telegraph API
+
+class TelegraphError(Exception):
+    pass
+
+
+def api(method, **params):
+    import requests
+    r = requests.post(API + method, data=params, timeout=20)
+    data = r.json()
+    if not data.get("ok"):
+        raise TelegraphError(data.get("error") or "unknown error")
+    return data["result"]
+
+
+# ------------------------------------------------------------ editor window
+
+EDITOR_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<style>
+:root{--bg:#17181c;--panel:#1f2026;--fg:#e9e9ee;--muted:#9a9aa6;--accent:#f38ea8;--line:#2d2e36}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);
+font:15px/1.5 -apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif}
+#app{display:flex;flex-direction:column;height:100%}
+header{display:flex;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
+header button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;
+padding:5px 9px;cursor:pointer;font-size:13px}header button:hover{border-color:var(--accent)}
+header .sp{flex:1}header select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px}
+main{flex:1;display:flex;min-height:0}
+.col{flex:1;display:flex;flex-direction:column;min-width:0;padding:12px;gap:8px}
+.col+.col{border-left:1px solid var(--line);overflow:auto}
+input,textarea{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;width:100%}
+input:focus,textarea:focus{outline:none;border-color:var(--accent)}
+#title{font-size:20px;font-weight:600}textarea{flex:1;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:14px}
+footer{display:flex;gap:10px;padding:10px 12px;border-top:1px solid var(--line);align-items:center}
+footer .status{flex:1;color:var(--muted);font-size:13px}
+.primary{background:var(--accent);color:#2a0d16;border:none;border-radius:10px;padding:9px 16px;font-weight:600;cursor:pointer}
+.ghost{background:transparent;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:9px 14px;cursor:pointer}
+.primary:disabled{opacity:.5;cursor:default}
+/* preview in Instant View style */
+#pv{font-family:Georgia,"Noto Serif",serif;font-size:17px;line-height:1.6}
+#pv h1{font:700 26px/1.25 -apple-system,"Segoe UI",Roboto,sans-serif;margin:4px 0 2px}
+#pv .by{color:var(--muted);font:13px -apple-system,"Segoe UI",Roboto,sans-serif;margin-bottom:14px}
+#pv h3{font:700 21px/1.3 -apple-system,"Segoe UI",Roboto,sans-serif;margin:18px 0 6px}
+#pv h4{font:600 18px/1.3 -apple-system,"Segoe UI",Roboto,sans-serif;margin:14px 0 4px}
+#pv blockquote{border-left:3px solid var(--accent);margin:10px 0;padding:2px 12px;font-style:italic}
+#pv pre{background:var(--panel);padding:10px;border-radius:8px;overflow:auto;font-size:14px}
+#pv code{background:var(--panel);padding:1px 4px;border-radius:4px;font-size:.9em}
+#pv img{max-width:100%;border-radius:6px}#pv figcaption{color:var(--muted);font-size:13px;text-align:center}
+#pv hr{border:none;border-top:1px solid var(--line);margin:18px 0}#pv a{color:var(--accent)}
+.empty{color:var(--muted);font-style:italic}
+</style></head><body><div id="app">
+<header>
+<button data-w="**" title="Жирный"><b>B</b></button><button data-w="*" title="Курсив"><i>I</i></button>
+<button data-w="~~" title="Зачёркнутый"><s>S</s></button><button data-w="`" title="Код">&lt;/&gt;</button>
+<button data-l="# " title="Заголовок">H1</button><button data-l="## " title="Подзаголовок">H2</button>
+<button data-l="- " title="Список">• Список</button><button data-l="1. " title="Нумерованный">1. Список</button>
+<button data-l="> " title="Цитата">❝ Цитата</button><button id="bcode" title="Блок кода">{ }</button>
+<button id="blink" title="Ссылка">🔗</button><button id="bimg" title="Картинка по ссылке">🖼</button><button id="bhr" title="Разделитель">―</button>
+<span class="sp"></span><select id="mine"><option value="">Мои статьи…</option></select>
+</header>
+<main><div class="col">
+<input id="title" placeholder="Заголовок статьи" maxlength="256">
+<input id="author" placeholder="Автор (необязательно)" maxlength="128">
+<textarea id="body" placeholder="Текст статьи. Пустая строка — новый абзац.&#10;# Заголовок, ## подзаголовок, - список, > цитата, **жирный**, *курсив*, [ссылка](https://…), ![подпись](https://…/картинка.jpg)"></textarea>
+</div><div class="col"><div id="pv"></div></div></main>
+<footer><span class="status" id="st">Черновик сохраняется автоматически</span>
+<button class="ghost" id="newb">Новая</button><button class="ghost" id="cancel">Закрыть</button>
+<button class="primary" id="pub">Опубликовать и отправить</button></footer></div>
+<script>
+const $=id=>document.getElementById(id), body=$('body'), title=$('title'), author=$('author');
+let editPath='';
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function inl(t){t=esc(t);
+ return t.replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g,(m,a,b)=>'<b>'+(a||b)+'</b>')
+ .replace(/~~([^~\n]+)~~/g,'<s>$1</s>').replace(/\*([^*\n]+)\*|_([^_\n]+)_/g,(m,a,b)=>'<i>'+(a||b)+'</i>')
+ .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g,'<a href="$2">$1</a>');}
+function md(src){const L=src.replace(/\r\n/g,'\n').split('\n');let o='',p=[],i=0;
+ const fl=()=>{if(p.length){o+='<p>'+p.map(inl).join('<br>')+'</p>';p=[];}};
+ while(i<L.length){const raw=L[i],l=raw.trim();let m;
+  if(!l){fl();i++;continue}
+  if(l.startsWith('```')){fl();let c=[];i++;while(i<L.length&&!L[i].trim().startsWith('```'))c.push(L[i++]);i++;o+='<pre>'+esc(c.join('\n'))+'</pre>';continue}
+  if(m=l.match(/^(#{1,6})\s+(.*)$/)){fl();o+=(m[1].length==1?'<h3>':'<h4>')+inl(m[2])+(m[1].length==1?'</h3>':'</h4>');i++;continue}
+  if(/^(-{3,}|\*{3,}|_{3,})$/.test(l)){fl();o+='<hr>';i++;continue}
+  if(m=l.match(/^!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)$/)){fl();o+='<figure><img src="'+esc(m[2])+'">'+(m[1]?'<figcaption>'+esc(m[1])+'</figcaption>':'')+'</figure>';i++;continue}
+  if(l.startsWith('>')){fl();let q=[];while(i<L.length&&L[i].trim().startsWith('>'))q.push(L[i++].trim().slice(1).trim());o+='<blockquote>'+q.map(inl).join('<br>')+'</blockquote>';continue}
+  if(/^\s*([-*•]|\d+[.)])\s+/.test(raw)){fl();const ol=/^\s*\d+[.)]\s+/.test(raw);let it=[];
+   while(i<L.length&&/^\s*([-*•]|\d+[.)])\s+/.test(L[i])&&/^\s*\d+[.)]\s+/.test(L[i])==ol)it.push('<li>'+inl(L[i++].replace(/^\s*([-*•]|\d+[.)])\s+/,''))+'</li>');
+   o+=(ol?'<ol>':'<ul>')+it.join('')+(ol?'</ol>':'</ul>');continue}
+  p.push(l);i++}
+ fl();return o}
+function render(){$('pv').innerHTML='<h1>'+(esc(title.value)||'<span class="empty">Без заголовка</span>')+'</h1>'+
+ '<div class="by">'+esc(author.value||'')+'</div>'+(md(body.value)||'<p class="empty">Здесь будет предпросмотр статьи</p>');}
+let t=null;function changed(){render();clearTimeout(t);t=setTimeout(()=>exd.send({type:'draft',title:title.value,author:author.value,body:body.value,path:editPath}),600)}
+[title,author,body].forEach(e=>e.addEventListener('input',changed));
+function wrap(w){const s=body.selectionStart,e=body.selectionEnd,v=body.value,sel=v.slice(s,e)||'текст';
+ body.value=v.slice(0,s)+w+sel+w+v.slice(e);body.focus();body.setSelectionRange(s+w.length,s+w.length+sel.length);changed()}
+function line(pfx){const s=body.selectionStart,v=body.value,b=v.lastIndexOf('\n',s-1)+1;
+ body.value=v.slice(0,b)+pfx+v.slice(b);body.focus();body.setSelectionRange(s+pfx.length,s+pfx.length);changed()}
+function ins(txt){const s=body.selectionStart,v=body.value;body.value=v.slice(0,s)+txt+v.slice(body.selectionEnd);body.focus();
+ body.setSelectionRange(s+txt.length,s+txt.length);changed()}
+document.querySelectorAll('[data-w]').forEach(b=>b.onclick=()=>wrap(b.dataset.w));
+document.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>line(b.dataset.l));
+$('bcode').onclick=()=>ins('\n```\nкод\n```\n');$('bhr').onclick=()=>ins('\n---\n');
+function tpl(before,mid,after){const s=body.selectionStart,e=body.selectionEnd,v=body.value,sel=v.slice(s,e);
+ const txt=before+(sel||mid)+after;body.value=v.slice(0,s)+txt+v.slice(e);body.focus();
+ const u=s+txt.lastIndexOf('https://');body.setSelectionRange(u,u+8);changed()}
+$('blink').onclick=()=>{tpl('[','текст ссылки','](https://)');$('st').textContent='Впишите адрес ссылки после https://'};
+$('bimg').onclick=()=>{tpl('\n![','подпись','](https://)\n');$('st').textContent='Впишите адрес картинки после https:// (jpg, png, gif)'};
+$('pub').onclick=()=>{if(!title.value.trim()){$('st').textContent='Нужен заголовок';title.focus();return}
+ if(!body.value.trim()){$('st').textContent='Статья пустая';body.focus();return}
+ $('pub').disabled=true;$('st').textContent='Публикую…';exd.send({type:'publish',title:title.value,author:author.value,body:body.value,path:editPath})};
+$('cancel').onclick=()=>exd.send({type:'close'});
+let armed=false;$('newb').onclick=()=>{if(body.value&&!armed){armed=true;$('newb').textContent='Точно очистить?';
+ setTimeout(()=>{armed=false;$('newb').textContent='Новая'},3000);return}
+ armed=false;$('newb').textContent='Новая';editPath='';title.value='';body.value='';$('pub').textContent='Опубликовать и отправить';changed()};
+$('mine').onchange=e=>{if(e.target.value)exd.send({type:'load',path:e.target.value});e.target.value=''};
+exd.onMessage(d=>{
+ if(d.type==='init'){title.value=d.title||'';author.value=d.author||'';body.value=d.body||'';editPath=d.path||'';
+  const s=$('mine');(d.mine||[]).forEach(a=>{const o=document.createElement('option');o.value=a.path;o.textContent=a.title;s.appendChild(o)});
+  $('pub').textContent=editPath?'Сохранить изменения и отправить':'Опубликовать и отправить';render()}
+ else if(d.type==='status'){$('st').textContent=d.text;$('pub').disabled=!!d.busy}
+ else if(d.type==='loaded'){title.value=d.title;author.value=d.author||'';body.value=d.body;editPath=d.path;
+  $('pub').textContent='Сохранить изменения и отправить';changed()}
+});
+render();
+</script></body></html>"""
+
+
+class TelegraphArticlePlugin(BasePlugin):
+
+    def on_plugin_load(self):
+        self.window = None
+        self.add_menu_item(MenuItemData(
+            menu_type=MenuItemType.CHAT_ACTION_MENU, text="Написать статью",
+            icon="msg_instantview", item_id="telegraph_article_new", on_click=self.open_editor))
+
+    def on_plugin_unload(self):
+        try:
+            if self.window is not None:
+                self.window.close()
+        except Exception:
+            pass
+
+    def create_settings(self):
+        mine = self._mine()
+        items = [
+            Header(text="Telegraph Article"),
+            Input(key="author_name", text="Автор по умолчанию", default="",
+                  subtext="Подставляется в новые статьи.", icon="msg_contacts"),
+            Divider(text="Статьи публикуются на telegra.ph — их может открыть любой, у кого есть ссылка."),
+        ]
+        if mine:
+            items.append(Header(text="Мои статьи"))
+            for a in mine[:15]:
+                items.append(Text(text=a["title"], icon="msg_link", on_click=lambda *_, u=a["url"]: self._copy(u)))
+            items.append(Divider(text="Нажатие копирует ссылку. Редактировать — в окне статьи, список «Мои статьи…»."))
+        return items
+
+    # ---- helpers
+    def _mine(self):
+        try:
+            return json.loads(self.get_setting("articles", "[]"))
+        except Exception:
+            return []
+
+    def _remember(self, path, url, title):
+        mine = [a for a in self._mine() if a.get("path") != path]
+        mine.insert(0, {"path": path, "url": url, "title": title})
+        self.set_setting("articles", json.dumps(mine[:50], ensure_ascii=False))
+
+    def _copy(self, text):
+        try:
+            from android_utils import copy_to_clipboard
+            copy_to_clipboard(text)
+            toast("Ссылка скопирована")
+        except Exception:
+            toast(text)
+
+    def _token(self, author):
+        token = self.get_setting("access_token", "")
+        if token:
+            return token
+        acc = api("createAccount", short_name="exDesktop", author_name=author or "")
+        token = acc["access_token"]
+        self.set_setting("access_token", token)
+        return token
+
+    # ---- editor
+    def open_editor(self, context):
+        try:
+            dialog_id = int(context.get("dialog_id") or 0)
+        except Exception:
+            dialog_id = 0
+        if not dialog_id:
+            toast("Откройте чат, в который нужно отправить статью", error=True)
+            return
+        try:
+            from ui.webapp import WebApp
+        except Exception:
+            toast("Редактор статей доступен только в exDesktop", error=True)
+            return
+        if self.window is not None:
+            try:
+                self.window.close()
+            except Exception:
+                pass
+        self.dialog_id = dialog_id
+        self.window = WebApp("Статья", html=EDITOR_HTML, width=1100, height=760,
+                             on_message=self._on_message, on_load=self._on_load,
+                             on_close=lambda: setattr(self, "window", None))
+        self.window.show()
+
+    def _on_load(self, *args):
+        try:
+            draft = json.loads(self.get_setting("draft", "{}"))
+        except Exception:
+            draft = {}
+        self.window.send({
+            "type": "init",
+            "title": draft.get("title", ""),
+            "author": draft.get("author") or self.get_setting("author_name", ""),
+            "body": draft.get("body", ""),
+            "path": draft.get("path", ""),
+            "mine": [{"path": a["path"], "title": a["title"]} for a in self._mine()],
+        })
+
+    def _status(self, text, busy=False):
+        if self.window is not None:
+            self.window.send({"type": "status", "text": text, "busy": busy})
+
+    def _on_message(self, data):
+        if not isinstance(data, dict):
+            return
+        kind = data.get("type")
+        if kind == "draft":
+            self.set_setting("draft", json.dumps({k: data.get(k, "") for k in ("title", "author", "body", "path")},
+                                                 ensure_ascii=False))
+        elif kind == "close":
+            if self.window is not None:
+                self.window.close()
+        elif kind == "publish":
+            threading.Thread(target=self._publish, args=(data,), daemon=True).start()
+        elif kind == "load":
+            threading.Thread(target=self._load, args=(data.get("path", ""),), daemon=True).start()
+
+    def _load(self, path):
+        try:
+            page = api("getPage", path=path, return_content="true")
+            self.window.send({"type": "loaded", "path": path, "title": page.get("title", ""),
+                              "author": page.get("author_name", ""),
+                              "body": nodes_to_markdown(page.get("content"))})
+        except Exception as e:
+            self._status("Не удалось загрузить статью: %s" % e)
+
+    def _publish(self, data):
+        title = (data.get("title") or "").strip()[:256]
+        author = (data.get("author") or "").strip()[:128]
+        path = data.get("path") or ""
+        try:
+            nodes = markdown_to_nodes(data.get("body") or "")
+            if not nodes:
+                self._status("Статья пустая")
+                return
+            content = json.dumps(nodes, ensure_ascii=False)
+            if len(content.encode("utf-8")) > 64 * 1024:
+                self._status("Слишком длинная статья: у Telegraph лимит 64 КБ")
+                return
+            token = self._token(author)
+            params = dict(access_token=token, title=title, author_name=author, content=content)
+            page = api("editPage", path=path, **params) if path else api("createPage", **params)
+            url, path = page["url"], page["path"]
+            self._remember(path, url, title)
+            self.set_setting("draft", "{}")
+            text = "<b>%s</b>" % html.escape(title)
+            summary = excerpt(nodes)
+            if summary:
+                text += "\n%s" % html.escape(summary)
+            text += "\n\n%s" % url
+            if send_message is None:
+                self._status("Опубликовано: %s (отправка в чат недоступна)" % url)
+                return
+            send_message({"peer": self.dialog_id, "message": text}, parse_mode="HTML")
+            toast("Статья отправлена")
+            if self.window is not None:
+                self.window.close()
+        except Exception as e:
+            traceback.print_exc()
+            self._status("Ошибка: %s" % e)

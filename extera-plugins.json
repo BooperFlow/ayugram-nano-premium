@@ -13,7 +13,7 @@
       "sha256": "e7d5af2bc982dab7863ae01e2dd6d06d19c98c6dcaf0699e4914b8c7a9089452",
       "size": 8172,
       "category": "appearance",
-      "updated_at": "2026-12-11T17:23:26Z"
+      "updated_at": "2026-12-11T20:15:03Z"
     },
     {
       "id": "nano_premium",
@@ -25,7 +25,7 @@
       "sha256": "2dcf034d1eaf56ee6cdc76090c3b26cdde953f4d644041a5b2c77fd60b708789",
       "size": 58700,
       "category": "ai",
-      "updated_at": "2026-12-11T17:23:26Z"
+      "updated_at": "2026-12-11T20:15:03Z"
     },
     {
       "id": "unified_theme",
@@ -37,7 +37,7 @@
       "sha256": "d0f1c648c1b50a170bdedb6b7006058d9d9483811aa30d2f07724f35c787715a",
       "size": 17207,
       "category": "appearance",
-      "updated_at": "2026-12-11T17:23:26Z"
+      "updated_at": "2026-12-11T20:15:03Z"
     }
   ]
 }
