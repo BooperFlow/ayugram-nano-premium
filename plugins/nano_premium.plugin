@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __min_version__ = "11.12.0"
 
 import re
@@ -50,8 +50,13 @@ except Exception:  # pragma: no cover
 
 
 def log(msg):
+    msg = str(msg)
     try:
-        _sdk_log("[NanoPremium] " + str(msg))
+        _sdk_log("[NanoPremium] " + msg)
+    except Exception:
+        pass
+    try:
+        jclass("android.util.Log").i("NanoPremium", msg[:3500])
     except Exception:
         pass
 
