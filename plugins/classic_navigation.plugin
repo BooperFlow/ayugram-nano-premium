@@ -1,0 +1,203 @@
+"""
+Classic Navigation — navigation like the old Telegram.
+
+* Side menu (hamburger ☰) on the chat list instead of bottom tabs.
+* Bottom tab bar (Chats / Settings / Profile) hidden; Settings and your
+  profile open from the side menu, as before.
+* Search as a magnifier icon in the header instead of a search field.
+
+Uses AyuGram's own navigation settings, applied live. Your previous values
+are saved and restored when the plugin is disabled or removed.
+No network access, no message or account access.
+"""
+
+__id__ = "classic_navigation"
+__name__ = "Classic Navigation"
+__description__ = "Навигация как в старом Telegram: боковое меню ☰ вместо нижних вкладок, настройки и профиль из меню, поиск значком. При отключении всё возвращается как было."
+__author__ = "BooperFlow"
+__version__ = "1.0.0"
+__min_version__ = "11.12.0"
+__category__ = "appearance"
+
+import traceback
+
+from java import jclass, jint, jarray
+from base_plugin import BasePlugin
+from android_utils import log as _sdk_log, run_on_ui_thread
+from ui.settings import Header, Switch, Text, Divider
+
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:  # pragma: no cover
+    BulletinHelper = None
+
+MODE_VISIBLE, MODE_HIDDEN, MODE_FLOATING = 0, 1, 2
+
+
+def log(msg):
+    msg = str(msg)
+    try:
+        _sdk_log("[ClassicNav] " + msg)
+    except Exception:
+        pass
+    try:
+        jclass("android.util.Log").i("ClassicNav", msg[:3500])
+    except Exception:
+        pass
+
+
+def toast(text):
+    def _show():
+        try:
+            if BulletinHelper is not None:
+                BulletinHelper.show_info(text)
+        except Exception:
+            pass
+    run_on_ui_thread(_show)
+
+
+def extera():
+    return jclass("com.exteragram.messenger.ExteraConfig")
+
+
+def bottom_bar():
+    return jclass("com.exteragram.messenger.config.BottomNavigationBar")
+
+
+# ---------------------------------------------------------------- state
+
+def read_current():
+    """Current values of the app's own navigation settings."""
+    e = extera()
+    return {
+        "drawer": bool(e.getNavigationDrawer()),
+        "bar_mode": int(bottom_bar().getMode()),
+        "hide_search": bool(e.getHideDialogsSearchBar()),
+    }
+
+
+def write_state(drawer, bar_mode, hide_search):
+    """Write values the same way AyuGram's Navigation settings screen does."""
+    e = extera()
+    e.setNavigationDrawer(bool(drawer))
+    prefs = e.getPreferences().edit()
+    prefs.putInt("bottomNavigationBarMode", jint(int(bar_mode)))
+    prefs.apply()
+    bottom_bar().setMode(jint(int(bar_mode)))
+    e.ensureSettingsVisibility()
+    e.setHideDialogsSearchBar(bool(hide_search))
+
+
+def refresh_ui():
+    """Rebuild the visible screens so the change is applied without a restart."""
+    try:
+        account = int(jclass("org.telegram.messenger.UserConfig").selectedAccount)
+        nc = jclass("org.telegram.messenger.NotificationCenter")
+        nc.getInstance(account).postNotificationName(
+            nc.mainUserInfoChanged, jarray(jclass("java.lang.Object"))([]))
+    except Exception:
+        log("notify failed: " + traceback.format_exc())
+    launch = None
+    try:
+        launch = jclass("org.telegram.ui.LaunchActivity").instance
+    except Exception:
+        pass
+    if launch is None:
+        return
+    try:
+        m = launch.getClass().getDeclaredMethod("syncDrawerContainerEnabled")
+        m.setAccessible(True)
+        m.invoke(launch)
+    except Exception:
+        log("syncDrawerContainerEnabled: " + traceback.format_exc())
+    try:
+        layout = launch.getActionBarLayout()
+        if layout is not None:
+            layout.rebuildFragments(jint(0))
+    except Exception:
+        log("rebuildFragments: " + traceback.format_exc())
+
+
+# ---------------------------------------------------------------- plugin
+
+class ClassicNavigationPlugin(BasePlugin):
+
+    def on_plugin_load(self):
+        try:
+            if not self.get_setting("orig_saved", False):
+                cur = read_current()
+                self.set_setting("orig_drawer", cur["drawer"])
+                self.set_setting("orig_bar_mode", cur["bar_mode"])
+                self.set_setting("orig_hide_search", cur["hide_search"])
+                self.set_setting("orig_saved", True)
+                log("saved original navigation: %s" % cur)
+        except Exception:
+            log("save original failed: " + traceback.format_exc())
+        self.apply()
+
+    def on_plugin_unload(self):
+        self.restore()
+
+    # ---- settings
+    def create_settings(self):
+        return [
+            Header(text="Навигация как в старом Telegram"),
+            Switch(key="drawer", text="Боковое меню ☰", default=True,
+                   subtext="Кнопка меню в списке чатов и свайп от края экрана.",
+                   icon="msg_list", on_change=lambda v: self.apply()),
+            Switch(key="hide_tabs", text="Убрать нижние вкладки", default=True,
+                   subtext="«Чаты / Настройки / Профиль» — настройки и профиль откроются из бокового меню.",
+                   icon="msg_folders", on_change=lambda v: self.apply()),
+            Switch(key="search_icon", text="Поиск значком в шапке", default=True,
+                   subtext="Вместо строки поиска над списком чатов.",
+                   icon="msg_search", on_change=lambda v: self.apply()),
+            Divider(),
+            Text(text="Вернуть как было до плагина", icon="msg_retry", red=True,
+                 on_click=lambda *_: self.restore(notify=True)),
+            Divider(text="Используются настройки навигации самого AyuGram. "
+                         "При отключении или удалении плагина всё возвращается."),
+        ]
+
+    # ---- apply / restore
+    def apply(self):
+        drawer = self.get_setting("drawer", True)
+        hide_tabs = self.get_setting("hide_tabs", True)
+        search_icon = self.get_setting("search_icon", True)
+        orig_mode = int(self.get_setting("orig_bar_mode", MODE_VISIBLE))
+        if hide_tabs:
+            mode = MODE_HIDDEN
+        else:
+            mode = orig_mode if orig_mode != MODE_HIDDEN else MODE_VISIBLE
+        if not drawer and mode == MODE_HIDDEN:
+            # Without the side menu and without tabs there would be no way to Settings.
+            drawer = True
+            toast("Без нижних вкладок боковое меню нужно — оставил его включённым")
+        hide_search = search_icon or bool(self.get_setting("orig_hide_search", False))
+
+        def _do():
+            try:
+                write_state(drawer, mode, hide_search)
+                refresh_ui()
+                log("applied: drawer=%s bar_mode=%s hide_search=%s" % (drawer, mode, hide_search))
+            except Exception:
+                log("apply failed: " + traceback.format_exc())
+                toast("Classic Navigation: не удалось применить, подробности в логе")
+        run_on_ui_thread(_do)
+
+    def restore(self, notify=False):
+        if not self.get_setting("orig_saved", False):
+            return
+        drawer = bool(self.get_setting("orig_drawer", False))
+        mode = int(self.get_setting("orig_bar_mode", MODE_VISIBLE))
+        hide_search = bool(self.get_setting("orig_hide_search", False))
+
+        def _do():
+            try:
+                write_state(drawer, mode, hide_search)
+                refresh_ui()
+                log("restored: drawer=%s bar_mode=%s hide_search=%s" % (drawer, mode, hide_search))
+                if notify:
+                    toast("Навигация возвращена. Выключите плагин, чтобы она не включилась снова.")
+            except Exception:
+                log("restore failed: " + traceback.format_exc())
+        run_on_ui_thread(_do)

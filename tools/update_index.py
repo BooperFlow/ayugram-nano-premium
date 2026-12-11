@@ -34,7 +34,7 @@ for fn in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
         "file": rel,
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
-        "category": "ai",
+        "category": m.get("category", "ai"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     })
 
