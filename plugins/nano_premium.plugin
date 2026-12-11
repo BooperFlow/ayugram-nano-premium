@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 __min_version__ = "11.12.0"
 
 import re
@@ -1098,8 +1098,9 @@ class NanoPremiumPlugin(BasePlugin):
                    icon="msg_voice_unmuted"),
             Selector(key="stt_lang", text="Язык речи", default=0,
                      items=[name for name, _ in STT_LANGS], icon="msg_language"),
-            Switch(key="stt_ai_punct", text="Причесать текст Gemini Nano", default=False,
-                   subtext="Пунктуация и абзацы после распознавания (медленнее).", icon="msg_photo_text_regular"),
+            Switch(key="stt_ai_punct", text="Доработка текста Gemini Nano", default=True,
+                   subtext="После STT Nano расставляет пунктуацию и абзацы. Если Nano недоступна — остаётся текст STT.",
+                   icon="msg_photo_text_regular"),
             Divider(),
             Header(text="Gemini Nano вместо серверов Telegram"),
             Switch(key="ai_editor", text="AI-редактор текста", default=True,
@@ -1265,6 +1266,27 @@ class NanoPremiumPlugin(BasePlugin):
         lang = app_lang()
         return DEFAULT_REGION.get(lang, lang)
 
+    def polish_transcript(self, text):
+        """STT text -> Gemini Nano cleanup. Falls back to the raw STT text on any problem."""
+        if not text or not self.get_setting("stt_ai_punct", True):
+            return text
+        try:
+            t0 = time.time()
+            fixed = Nano.generate(
+                "This is an automatic speech-to-text transcript of a voice message. Add correct punctuation "
+                "and capitalization, split it into paragraphs, and fix only obvious recognition mistakes. "
+                "Do not summarize, translate, add or remove content. Keep the original language. "
+                "Output only the corrected text.\n\nTranscript:\n" + clip(text, 5000),
+                temperature=0.1)
+            # Guard against the model rewriting or truncating the message.
+            if fixed and 0.6 * len(text) <= len(fixed) <= 1.6 * len(text) + 40:
+                log("nano polish ok in %.1fs" % (time.time() - t0))
+                return fixed
+            log("nano polish rejected (%d -> %d chars)" % (len(text), len(fixed or "")))
+        except Exception as e:
+            log("nano polish failed, using raw STT: %s" % e)
+        return text
+
     def transcribe_message(self, message_object, delegate):
         Transcribed = jclass("org.telegram.tgnet.TLRPC$TL_messages_transcribedAudio")
         try:
@@ -1275,14 +1297,7 @@ class NanoPremiumPlugin(BasePlugin):
             pcm, rate = decode_to_pcm16k(path)
             seconds = len(pcm) / 2.0 / rate
             text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
-            if text and self.get_setting("stt_ai_punct", False):
-                try:
-                    text = Nano.generate(
-                        "Add correct punctuation, capitalization and paragraph breaks to this speech "
-                        "transcript. Do not change, add or remove words. Output only the text.\n\n" + text,
-                        temperature=0.1)
-                except Exception:
-                    log(traceback.format_exc())
+            text = self.polish_transcript(text)
             res = Transcribed()
             res.text = text or "…"
             res.pending = False
@@ -1422,6 +1437,7 @@ class NanoPremiumPlugin(BasePlugin):
                 pcm, rate = decode_to_pcm16k(path)
                 seconds = len(pcm) / 2.0 / rate
                 text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+                text = self.polish_transcript(text)
                 log("menu transcribe: %.1fs audio -> %d chars in %.1fs" % (seconds, len(text), time.time() - t0))
                 show_text_dialog("Расшифровка", text or "Речь не распознана")
             except Exception as e:
