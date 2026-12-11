@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 __min_version__ = "11.12.0"
 
 import re
@@ -747,6 +747,33 @@ def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
     return result
 
 
+STT_FEED_SPEED = 4.0   # how many times faster than real time audio is fed to the recognizer
+
+
+def feed_pcm(write_pfd, pcm, rate, speed, state):
+    """Write PCM into the recognizer's pipe at a bounded rate (SODA drops audio pushed all at once)."""
+    out = jclass("android.os.ParcelFileDescriptor$AutoCloseOutputStream")(write_pfd)
+    step = rate * 2 // 10          # 100 ms of 16-bit mono audio
+    delay = 0.1 / speed
+    try:
+        t0 = time.time()
+        for i, off in enumerate(range(0, len(pcm), step)):
+            if state.get("stop"):
+                break
+            out.write(pcm[off:off + step])
+            ahead = t0 + (i + 1) * delay - time.time()
+            if ahead > 0:
+                time.sleep(ahead)
+        out.flush()
+    except Exception as e:
+        log("feed stopped: %s" % e)
+    finally:
+        try:
+            out.close()
+        except Exception:
+            pass
+
+
 class OnDeviceStt:
     """Runs android.speech.SpeechRecognizer over a PCM file and returns text."""
 
@@ -781,20 +808,9 @@ class OnDeviceStt:
         return " ".join(t for t in texts if t).strip()
 
     def _run_chunk(self, pcm, rate, on_device):
-        import os
-        cache = app_context().getCacheDir().getAbsolutePath()
-        pcm_path = os.path.join(cache, "nano_stt_%d.pcm" % int(time.time() * 1000))
-        with open(pcm_path, "wb") as f:
-            f.write(pcm)
-        try:
-            return self._run(pcm_path, rate, 30 + len(pcm) / 2.0 / rate * 2, on_device)
-        finally:
-            try:
-                os.remove(pcm_path)
-            except Exception:
-                pass
+        return self._run(pcm, rate, 30 + len(pcm) / 2.0 / rate * 2, on_device)
 
-    def _run(self, pcm_path, rate, timeout, on_device):
+    def _run(self, pcm, rate, timeout, on_device):
         SpeechRecognizer = jclass("android.speech.SpeechRecognizer")
         RecognizerIntent = jclass("android.speech.RecognizerIntent")
         RecognitionListener = jclass("android.speech.RecognitionListener")
@@ -828,12 +844,14 @@ class OnDeviceStt:
                     log(traceback.format_exc())
 
             def onSegmentResults(self, bundle):
+                log("stt: segment result")
                 self._take(bundle)
 
             def onEndOfSegmentedSession(self):
                 done.set()
 
             def onResults(self, bundle):
+                log("stt: final result")
                 self._take(bundle)
                 done.set()
 
@@ -870,8 +888,10 @@ class OnDeviceStt:
                 intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, True)
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, False)
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, jint(1))
-                pfd = PFD.open(File(pcm_path), PFD.MODE_READ_ONLY)
+                read_end, write_end = PFD.createPipe()
+                pfd = read_end
                 state["pfd"] = pfd
+                run_bg(feed_pcm, write_end, pcm, rate, STT_FEED_SPEED, state)
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, jint(1))
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, jint(2))  # PCM_16BIT
@@ -893,6 +913,7 @@ class OnDeviceStt:
         finished = done.wait(timeout)
 
         def stop():
+            state["stop"] = True
             rec = state.get("rec")
             if rec is not None:
                 try:
