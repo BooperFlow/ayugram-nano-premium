@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.11"
+__version__ = "1.0.12"
 __min_version__ = "11.12.0"
 
 import re
@@ -649,7 +649,11 @@ DEFAULT_REGION = {"ru": "ru-RU", "en": "en-US", "uk": "uk-UA", "de": "de-DE", "e
 
 
 class SttError(Exception):
-    pass
+    code = None
+
+
+# SpeechRecognizer errors worth retrying: network/timeout, busy, server disconnected, too many requests
+RETRYABLE_STT_ERRORS = (2, 4, 5, 8, 10, 11)
 
 
 def decode_to_pcm16k(path):
@@ -792,22 +796,38 @@ class OnDeviceStt:
             return ""
         engine = None
         texts = []
-        for chunk in chunks:
+        failed = 0
+        for i, chunk in enumerate(chunks):
+            if i:
+                time.sleep(0.6)   # let the previous recognizer session unbind (else ERROR_SERVER_DISCONNECTED)
             order = (engine,) if engine is not None else (True, False)
             last_err = None
+            done = False
             for on_device in order:
-                try:
-                    texts.append(self._run_chunk(chunk, rate, on_device))
-                    engine = on_device
-                    last_err = None
+                for attempt in range(3):
+                    try:
+                        texts.append(self._run_chunk(chunk, rate, on_device))
+                        engine = on_device
+                        last_err = None
+                        done = True
+                        break
+                    except SttError as e:
+                        last_err = e
+                        log("STT chunk %d/%d (%s, try %d) failed: %s" % (
+                            i + 1, len(chunks), "on-device" if on_device else "service", attempt + 1, e))
+                        if getattr(e, "code", None) in RETRYABLE_STT_ERRORS:
+                            time.sleep(1.0 + attempt)
+                            continue
+                        break
+                if done:
                     break
-                except SttError as e:
-                    last_err = e
-                    log("STT (%s) failed: %s" % ("on-device" if on_device else "service", e))
-            if last_err is not None:
-                if texts:
-                    break
-                raise last_err
+            if not done:
+                failed += 1
+                if not texts and i == len(chunks) - 1 and last_err is not None:
+                    raise last_err
+                texts.append("[…]")
+        if failed:
+            log("stt: %d of %d chunk(s) not recognized" % (failed, len(chunks)))
         return " ".join(t for t in texts if t).strip()
 
     def _run_chunk(self, pcm, rate, on_device):
@@ -945,7 +965,9 @@ class OnDeviceStt:
         if err in (12, 13):
             raise SttError("языковая модель %s не скачана — запущена загрузка, повторите позже" % lang)
         if err is not None:
-            raise SttError("ошибка распознавания: %s" % err)
+            e = SttError("ошибка распознавания: %s" % err)
+            e.code = err
+            raise e
         if not finished:
             raise SttError("таймаут распознавания")
         return ""
