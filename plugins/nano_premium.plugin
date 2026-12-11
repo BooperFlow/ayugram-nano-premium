@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __min_version__ = "11.12.0"
 
 import re
@@ -180,9 +180,14 @@ class Nano:
     def futures(cls):
         with cls._lock:
             if cls._futures is None:
-                Generation = jclass("com.google.mlkit.genai.prompt.Generation")
                 Futures = jclass("com.google.mlkit.genai.prompt.java.GenerativeModelFutures")
-                model = Generation.INSTANCE.getClient()
+                try:
+                    # AyuGram's own factory: respects its fast/preview model settings.
+                    model = jclass("com.exteragram.messenger.ai.network.backend.OnDeviceAvailability").createModel()
+                except Exception:
+                    log("OnDeviceAvailability.createModel failed: " + traceback.format_exc())
+                    cfg = jclass("com.google.mlkit.genai.prompt.GenerationConfig$Builder")().build()
+                    model = jclass("com.google.mlkit.genai.prompt.Generation").INSTANCE.getClient(cfg)
                 cls._futures = Futures.from_(model)
             return cls._futures
 
