@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "Nano Premium",
+  "homepage": "https://github.com/BooperFlow/ayugram-nano-premium",
+  "plugins": [
+    {
+      "id": "nano_premium",
+      "name": "Nano Premium",
+      "version": "1.0.0",
+      "description": "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов.",
+      "author": "BooperFlow",
+      "file": "plugins/nano_premium.plugin",
+      "sha256": "2a9abea049d67be80eeb59337f4332d65952406020dcb0eb7136267f94b74c67",
+      "size": 49101,
+      "category": "ai",
+      "updated_at": "2026-12-11T15:25:46Z"
+    }
+  ]
+}

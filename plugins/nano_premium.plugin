@@ -1,0 +1,1285 @@
+"""
+Nano Premium — Premium AI features of Telegram, done locally on Gemini Nano.
+
+* Voice / round-video transcription with the Android on-device speech
+  recognizer (works offline, no Premium needed). Uses the native "→A" button.
+* AI editor (styles, proofreading, translation, emojify) answered by Gemini
+  Nano instead of Telegram servers.
+* Articles (rich messages): "Compose with AI" and AI editing of articles are
+  generated locally.
+* Summaries of messages and posts are generated locally.
+* Extra: "Continue text" in the chat menu, "AI reply" and "Summary / article
+  summary" in the message menu.
+
+Nothing is sent to any server: text and audio stay on the device.
+"""
+
+__id__ = "nano_premium"
+__name__ = "Nano Premium"
+__description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
+__author__ = "BooperFlow"
+__version__ = "1.0.0"
+__min_version__ = "11.12.0"
+
+import re
+import threading
+import time
+import traceback
+
+from java import jclass, dynamic_proxy, jint, jarray, jbyte
+
+from base_plugin import BasePlugin, MethodHook
+
+try:
+    from base_plugin import MenuItemData, MenuItemType
+except ImportError:  # older SDK naming
+    from base_plugin import MenuItemData, MenuItemTypes as MenuItemType
+
+from android_utils import log as _sdk_log, run_on_ui_thread
+from client_utils import get_last_fragment
+from ui.settings import Header, Switch, Selector, Text, Divider
+
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:  # pragma: no cover
+    BulletinHelper = None
+try:
+    from ui.alert import AlertDialogBuilder
+except Exception:  # pragma: no cover
+    AlertDialogBuilder = None
+
+
+def log(msg):
+    try:
+        _sdk_log("[NanoPremium] " + str(msg))
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Java helpers
+# --------------------------------------------------------------------------
+
+ApplicationLoader = jclass("org.telegram.messenger.ApplicationLoader")
+JInteger = jclass("java.lang.Integer")
+JFloat = jclass("java.lang.Float")
+ArrayList = jclass("java.util.ArrayList")
+
+
+def app_context():
+    return ApplicationLoader.applicationContext
+
+
+def java_class(name):
+    """java.lang.Class for an app class, loaded with the app class loader."""
+    loader = app_context().getClassLoader()
+    return jclass("java.lang.Class").forName(name, False, loader)
+
+
+def find_method(class_name, method_name, param_types=None):
+    """Find a declared method by name and (optionally) parameter type names."""
+    for m in java_class(class_name).getDeclaredMethods():
+        if m.getName() != method_name:
+            continue
+        if param_types is None:
+            return m
+        names = [p.getName() for p in m.getParameterTypes()]
+        if names == list(param_types):
+            return m
+    raise LookupError("%s.%s%s not found" % (class_name, method_name, param_types or ""))
+
+
+def simple_name(obj):
+    try:
+        return obj.getClass().getSimpleName()
+    except Exception:
+        return ""
+
+
+def show_bulletin(text, error=False):
+    def _show():
+        try:
+            if BulletinHelper is None:
+                return
+            if error and hasattr(BulletinHelper, "show_error"):
+                BulletinHelper.show_error(text)
+            elif hasattr(BulletinHelper, "show_info"):
+                BulletinHelper.show_info(text)
+            else:
+                BulletinHelper.show_simple(text)
+        except Exception:
+            log(traceback.format_exc())
+    run_on_ui_thread(_show)
+
+
+def show_text_dialog(title, text, on_insert=None):
+    def _show():
+        try:
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+            if activity is None or AlertDialogBuilder is None:
+                show_bulletin(text[:200])
+                return
+            b = AlertDialogBuilder(activity)
+            b.set_title(title)
+            b.set_message(text)
+
+            def _copy(builder, which):
+                copy_text(text)
+                show_bulletin("Скопировано")
+
+            if on_insert is not None:
+                b.set_positive_button("Вставить", lambda bld, w: on_insert(text))
+                b.set_neutral_button("Копировать", _copy)
+            else:
+                b.set_positive_button("Копировать", _copy)
+            b.set_negative_button("Закрыть", None)
+            b.show()
+        except Exception:
+            log(traceback.format_exc())
+            copy_text(text)
+            show_bulletin(title + " (скопировано): " + text[:160])
+    run_on_ui_thread(_show)
+
+
+def copy_text(text):
+    try:
+        jclass("org.telegram.messenger.AndroidUtilities").addToClipboard(text)
+    except Exception:
+        log(traceback.format_exc())
+
+
+def run_bg(fn, *args):
+    t = threading.Thread(target=fn, args=args, daemon=True)
+    t.start()
+    return t
+
+
+# --------------------------------------------------------------------------
+# Gemini Nano (ML Kit GenAI Prompt API, bundled into AyuGram)
+# --------------------------------------------------------------------------
+
+STATUS_NAMES = {0: "недоступна на устройстве", 1: "не скачана", 2: "скачивается", 3: "готова"}
+MAX_INPUT_CHARS = 6000
+
+
+class NanoError(Exception):
+    pass
+
+
+class Nano:
+    _lock = threading.Lock()
+    _futures = None
+
+    @classmethod
+    def futures(cls):
+        with cls._lock:
+            if cls._futures is None:
+                Generation = jclass("com.google.mlkit.genai.prompt.Generation")
+                Futures = jclass("com.google.mlkit.genai.prompt.java.GenerativeModelFutures")
+                model = Generation.INSTANCE.getClient()
+                cls._futures = Futures.from_(model)
+            return cls._futures
+
+    @classmethod
+    def status(cls):
+        return int(cls.futures().checkStatus().get())
+
+    @classmethod
+    def download(cls, on_done=None):
+        Callback = jclass("com.google.mlkit.genai.common.DownloadCallback")
+
+        class _Cb(dynamic_proxy(Callback)):
+            def onDownloadStarted(self, total):
+                show_bulletin("Gemini Nano: загрузка началась")
+
+            def onDownloadProgress(self, done):
+                pass
+
+            def onDownloadCompleted(self):
+                show_bulletin("Gemini Nano скачана и готова")
+                if on_done:
+                    on_done(True)
+
+            def onDownloadFailed(self, e):
+                show_bulletin("Gemini Nano: ошибка загрузки — %s" % e, error=True)
+                if on_done:
+                    on_done(False)
+
+        cls._download_cb = _Cb()  # keep a reference
+        cls.futures().download(cls._download_cb)
+
+    @classmethod
+    def generate(cls, prompt, temperature=0.3, max_tokens=None):
+        st = cls.status()
+        if st != 3:
+            if st == 1:
+                try:
+                    cls.download()
+                except Exception:
+                    log(traceback.format_exc())
+            raise NanoError("Gemini Nano " + STATUS_NAMES.get(st, "status %d" % st))
+        Builder = jclass("com.google.mlkit.genai.prompt.GenerateContentRequest$Builder")
+        TextPart = jclass("com.google.mlkit.genai.prompt.TextPart")
+        b = Builder(TextPart(prompt))
+        b.setTemperature(JFloat.valueOf(float(temperature)))
+        b.setTopK(JInteger.valueOf(16))
+        if max_tokens:
+            b.setMaxOutputTokens(JInteger.valueOf(int(max_tokens)))
+        resp = cls.futures().generateContent(b.build()).get()
+        cands = resp.getCandidates()
+        if cands is None or cands.size() == 0:
+            raise NanoError("пустой ответ модели")
+        text = cands.get(0).getText()
+        if not text or not str(text).strip():
+            raise NanoError("пустой ответ модели")
+        return clean_answer(str(text))
+
+
+def clean_answer(text):
+    text = text.strip()
+    # Drop a wrapping code fence that small models like to add.
+    m = re.match(r"^```[a-zA-Z]*\n(.*)\n```$", text, re.S)
+    if m:
+        text = m.group(1).strip()
+    for prefix in ("Вот исправленный текст:", "Вот текст:", "Here is the text:", "Result:", "Результат:"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    return text
+
+
+def clip(text, limit=MAX_INPUT_CHARS):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit] + " …"
+
+
+LANG_NAMES = {
+    "ru": "Russian", "en": "English", "uk": "Ukrainian", "be": "Belarusian", "kk": "Kazakh",
+    "de": "German", "fr": "French", "es": "Spanish", "it": "Italian", "pt": "Portuguese",
+    "pl": "Polish", "tr": "Turkish", "zh": "Chinese", "ja": "Japanese", "ko": "Korean",
+    "ar": "Arabic", "fa": "Persian", "uz": "Uzbek", "nl": "Dutch", "cs": "Czech",
+}
+
+
+def lang_name(code):
+    if not code:
+        return None
+    code = str(code).lower()
+    return LANG_NAMES.get(code.split("-")[0].split("_")[0], code)
+
+
+def app_lang():
+    try:
+        loc = jclass("org.telegram.messenger.LocaleController").getInstance().getCurrentLocale()
+        return str(loc.getLanguage()) or "ru"
+    except Exception:
+        return "ru"
+
+
+# --------------------------------------------------------------------------
+# Prompts
+# --------------------------------------------------------------------------
+
+DEFAULT_TONES = {
+    "formal": "formal, polite and professional",
+    "friendly": "friendly and warm",
+    "casual": "casual and relaxed",
+    "short": "short and concise",
+    "shorter": "shorter and more concise",
+    "longer": "more detailed",
+    "professional": "professional",
+    "funny": "funny and playful",
+    "humorous": "humorous",
+    "simple": "simple and easy to read",
+    "poetic": "poetic",
+    "confident": "confident",
+    "emoji": "lively, with emoji",
+}
+
+
+def tone_description(account, tone):
+    """Turn an InputAiComposeTone into a plain-language style instruction."""
+    if tone is None:
+        return None
+    kind = simple_name(tone)
+    try:
+        if kind == "inputAiComposeToneSingleUse":
+            return str(tone.custom_prompt or "").strip() or None
+        if kind == "inputAiComposeToneDefault":
+            t = str(tone.tone or "")
+            return "Rewrite it in a %s style." % DEFAULT_TONES.get(t.lower(), t)
+        controller = jclass("org.telegram.messenger.MessagesController").getInstance(account).getTonesController()
+        tones = controller.tones
+        for i in range(tones.size() if tones is not None else 0):
+            t = tones.get(i)
+            match = False
+            if kind == "inputAiComposeToneID":
+                match = getattr(t, "id", None) == tone.id
+            elif kind == "inputAiComposeToneSlug":
+                match = getattr(t, "slug", None) == tone.slug
+            if match:
+                prompt = getattr(t, "prompt", None)
+                if prompt:
+                    return str(prompt)
+                return "Rewrite it in the style \"%s\"." % t.title
+    except Exception:
+        log(traceback.format_exc())
+    return "Rewrite it in a different, better style."
+
+
+def compose_prompt(text, proofread, emojify, translate_to, style, rich=False):
+    tasks = []
+    if style:
+        tasks.append(style)
+    if proofread:
+        tasks.append("Fix spelling, grammar and punctuation. Keep the meaning, wording and style as close to the original as possible.")
+    if translate_to:
+        tasks.append("Translate the text into %s." % lang_name(translate_to))
+    if emojify:
+        tasks.append("Add a few fitting emoji.")
+    if not tasks:
+        tasks.append("Improve the text: make it clear and well written.")
+    keep_lang = "" if translate_to else " Answer in the same language as the text."
+    fmt = ("Keep the Markdown structure (# headings, lists, > quotes, **bold**, *italic*)."
+           if rich else "Keep line breaks.")
+    return (
+        "You are a text editor. Task: %s%s %s\n"
+        "Output ONLY the resulting text, without explanations or quotes.\n\n"
+        "Text:\n%s" % (" ".join(tasks), keep_lang, fmt, clip(text))
+    )
+
+
+def summary_prompt(text, lang=None):
+    target = lang_name(lang) if lang else None
+    lang_rule = ("Write in %s." % target) if target else "Write in the same language as the text."
+    return (
+        "Summarize the text below as 3-6 short bullet points starting with \"• \". "
+        "Keep only the key facts. %s Output only the bullet points.\n\nText:\n%s"
+        % (lang_rule, clip(text))
+    )
+
+
+def article_prompt(request, source_text=None):
+    base = (
+        "Write a Telegram article in Markdown. Use '# ' for the title, '## ' for section "
+        "headings, short paragraphs, '- ' bullet lists, '> ' for a quote when useful, "
+        "**bold** for key words. Answer in the language of the request. "
+        "Output only the article.\n\n"
+    )
+    if source_text:
+        return base + "Request: %s\n\nSource text:\n%s" % (request, clip(source_text, 4000))
+    return base + "Request: %s" % request
+
+
+# --------------------------------------------------------------------------
+# Rich (article) <-> Markdown
+# --------------------------------------------------------------------------
+
+IV = "org.telegram.tgnet.tl.TL_iv$"
+
+
+def iv(name):
+    return jclass(IV + name)()
+
+
+def rich_to_text(rt):
+    if rt is None:
+        return ""
+    kind = simple_name(rt)
+    if kind == "textPlain":
+        return str(rt.text or "")
+    if kind == "textEmpty":
+        return ""
+    try:
+        texts = rt.texts
+        if texts is not None and texts.size() > 0:
+            return "".join(rich_to_text(texts.get(i)) for i in range(texts.size()))
+    except Exception:
+        pass
+    try:
+        inner = rt.text
+        if inner is not None and not isinstance(inner, str):
+            s = rich_to_text(inner)
+            if kind == "textBold":
+                return "**%s**" % s if s else s
+            if kind == "textItalic":
+                return "*%s*" % s if s else s
+            if kind == "textFixed":
+                return "`%s`" % s if s else s
+            return s
+        if isinstance(inner, str):
+            return inner
+    except Exception:
+        pass
+    return ""
+
+
+def blocks_to_markdown(blocks):
+    out = []
+    if blocks is None:
+        return ""
+    for i in range(blocks.size()):
+        b = blocks.get(i)
+        kind = simple_name(b)
+        try:
+            if kind.startswith("pageBlockHeading"):
+                level = int(kind[-1]) if kind[-1].isdigit() else 2
+                out.append("#" * level + " " + rich_to_text(b.text))
+            elif kind in ("pageBlockTitle", "pageBlockHeader"):
+                out.append("# " + rich_to_text(b.text))
+            elif kind in ("pageBlockSubtitle", "pageBlockSubheader"):
+                out.append("## " + rich_to_text(b.text))
+            elif kind.startswith("pageBlockList") or kind.startswith("pageBlockOrderedList"):
+                ordered = kind.startswith("pageBlockOrderedList") or bool(getattr(b, "ordered", False))
+                items = b.items
+                for j in range(items.size()):
+                    it = items.get(j)
+                    t = rich_to_text(getattr(it, "text", None)) if hasattr(it, "text") else ""
+                    if not t and hasattr(it, "blocks"):
+                        t = blocks_to_markdown(it.blocks).replace("\n", " ")
+                    out.append(("%d. " % (j + 1) if ordered else "- ") + t)
+            elif kind.startswith("pageBlockBlockquote") or kind == "pageBlockPullquote":
+                if hasattr(b, "blocks") and getattr(b, "blocks", None) is not None:
+                    inner = blocks_to_markdown(b.blocks)
+                else:
+                    inner = rich_to_text(b.text)
+                out.append("\n".join("> " + ln for ln in inner.split("\n")))
+            elif kind == "pageBlockPreformatted":
+                out.append("```\n" + rich_to_text(b.text) + "\n```")
+            elif kind == "pageBlockDivider":
+                out.append("---")
+            elif kind == "pageBlockDetails":
+                out.append("**" + rich_to_text(getattr(b, "title", None)) + "**")
+                out.append(blocks_to_markdown(getattr(b, "blocks", None)))
+            else:
+                t = rich_to_text(getattr(b, "text", None))
+                if t:
+                    out.append(t)
+        except Exception:
+            log("block %s: %s" % (kind, traceback.format_exc()))
+    return "\n\n".join(x for x in out if x is not None and x != "")
+
+
+INLINE_RE = re.compile(r"(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\))")
+
+
+def plain(s):
+    t = iv("textPlain")
+    t.text = s
+    return t
+
+
+def wrap(kind, inner):
+    t = iv(kind)
+    t.text = inner
+    return t
+
+
+def md_inline(s):
+    parts = []
+    pos = 0
+    for m in INLINE_RE.finditer(s):
+        if m.start() > pos:
+            parts.append(plain(s[pos:m.start()]))
+        tok = m.group(0)
+        if tok.startswith("**") or tok.startswith("__"):
+            parts.append(wrap("textBold", md_inline(tok[2:-2])))
+        elif tok.startswith("`"):
+            parts.append(wrap("textFixed", plain(tok[1:-1])))
+        elif tok.startswith("["):
+            mm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+            u = iv("textUrl")
+            u.text = md_inline(mm.group(1))
+            u.url = mm.group(2)
+            u.webpage_id = 0
+            parts.append(u)
+        else:
+            parts.append(wrap("textItalic", md_inline(tok[1:-1])))
+        pos = m.end()
+    if pos < len(s):
+        parts.append(plain(s[pos:]))
+    if not parts:
+        return plain("")
+    if len(parts) == 1:
+        return parts[0]
+    c = iv("textConcat")
+    arr = ArrayList()
+    for p in parts:
+        arr.add(p)
+    c.texts = arr
+    return c
+
+
+def text_block(kind, s):
+    b = iv(kind)
+    b.text = md_inline(s)
+    return b
+
+
+def markdown_to_blocks(md):
+    blocks = ArrayList()
+    lines = md.replace("\r\n", "\n").split("\n")
+    para = []
+    i = 0
+
+    def flush_para():
+        if para:
+            blocks.add(text_block("pageBlockParagraph", "\n".join(para).strip()))
+            del para[:]
+
+    while i < len(lines):
+        line = lines[i].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            flush_para()
+            i += 1
+            continue
+        if stripped.startswith("```"):
+            flush_para()
+            code = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code.append(lines[i])
+                i += 1
+            i += 1
+            b = iv("pageBlockPreformatted")
+            b.text = plain("\n".join(code))
+            b.language = ""
+            blocks.add(b)
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if m:
+            flush_para()
+            level = min(len(m.group(1)), 3)
+            blocks.add(text_block("pageBlockHeading%d" % level, m.group(2).strip().strip("#").strip()))
+            i += 1
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", stripped):
+            flush_para()
+            blocks.add(iv("pageBlockDivider"))
+            i += 1
+            continue
+        if stripped.startswith(">"):
+            flush_para()
+            quote = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                quote.append(lines[i].strip()[1:].strip())
+                i += 1
+            b = text_block("pageBlockBlockquote", "\n".join(quote))
+            b.caption = iv("textEmpty")
+            blocks.add(b)
+            continue
+        if re.match(r"^([-*•]|\d+[.)])\s+", stripped):
+            flush_para()
+            ordered = bool(re.match(r"^\d+[.)]\s+", stripped))
+            lst = iv("pageBlockList")
+            items = ArrayList()
+            while i < len(lines) and re.match(r"^([-*•]|\d+[.)])\s+", lines[i].strip()):
+                item_text = re.sub(r"^([-*•]|\d+[.)])\s+", "", lines[i].strip())
+                it = iv("TL_pageListItemText")
+                it.text = md_inline(item_text)
+                items.add(it)
+                i += 1
+            lst.items = items
+            try:
+                lst.ordered = ordered
+            except Exception:
+                pass
+            blocks.add(lst)
+            continue
+        para.append(stripped)
+        i += 1
+    flush_para()
+    return blocks
+
+
+def markdown_to_rich_message(md):
+    msg = iv("RichMessage")
+    msg.blocks = markdown_to_blocks(md)
+    msg.photos = ArrayList()
+    msg.documents = ArrayList()
+    return msg
+
+
+def text_with_entities(text):
+    t = jclass("org.telegram.tgnet.TLRPC$TL_textWithEntities")()
+    t.text = text
+    t.entities = ArrayList()
+    return t
+
+
+def tl_error(text):
+    e = jclass("org.telegram.tgnet.TLRPC$TL_error")()
+    e.code = 400
+    e.text = text
+    return e
+
+
+# --------------------------------------------------------------------------
+# Speech recognition (Android on-device recognizer, audio from file)
+# --------------------------------------------------------------------------
+
+STT_LANGS = [
+    ("Как в приложении", None),
+    ("Русский", "ru-RU"),
+    ("English", "en-US"),
+    ("Українська", "uk-UA"),
+    ("Deutsch", "de-DE"),
+    ("Español", "es-ES"),
+    ("Français", "fr-FR"),
+    ("Italiano", "it-IT"),
+    ("Português", "pt-BR"),
+    ("Polski", "pl-PL"),
+    ("Türkçe", "tr-TR"),
+]
+
+DEFAULT_REGION = {"ru": "ru-RU", "en": "en-US", "uk": "uk-UA", "de": "de-DE", "es": "es-ES",
+                  "fr": "fr-FR", "it": "it-IT", "pt": "pt-BR", "pl": "pl-PL", "tr": "tr-TR",
+                  "be": "ru-RU", "kk": "kk-KZ", "uz": "uz-UZ"}
+
+
+class SttError(Exception):
+    pass
+
+
+def decode_to_pcm16k(path):
+    """Decode a voice / round video file into 16 kHz mono 16-bit PCM bytes."""
+    from array import array
+    FormatConverter = jclass("com.exteragram.messenger.speech.utils.FormatConverter")
+    rate = int(FormatConverter.getSampleRate(path))
+    stream = FormatConverter.extractAndConvertToPcm(path, False)
+    baos = jclass("java.io.ByteArrayOutputStream")()
+    try:
+        buf = jarray(jbyte)(65536)
+        while True:
+            n = stream.read(buf, 0, 65536)
+            if n is None or n < 0:
+                break
+            baos.write(buf, 0, n)
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    data = bytes(baos.toByteArray())
+    if len(data) % 2:
+        data = data[:-1]
+    samples = array("h")
+    samples.frombytes(data)
+    if rate in (48000, 32000) or rate % 16000 == 0 and rate > 16000:
+        step = rate // 16000
+        samples = samples[::step]
+        rate = 16000
+    return samples.tobytes(), rate
+
+
+class OnDeviceStt:
+    """Runs android.speech.SpeechRecognizer over a PCM file and returns text."""
+
+    def __init__(self, language):
+        self.language = language
+
+    def transcribe(self, pcm, rate, timeout):
+        import os
+        cache = app_context().getCacheDir().getAbsolutePath()
+        pcm_path = os.path.join(cache, "nano_stt_%d.pcm" % int(time.time() * 1000))
+        with open(pcm_path, "wb") as f:
+            f.write(pcm)
+        try:
+            last_err = None
+            for on_device in (True, False):
+                try:
+                    return self._run(pcm_path, rate, timeout, on_device)
+                except SttError as e:
+                    last_err = e
+                    log("STT (%s) failed: %s" % ("on-device" if on_device else "service", e))
+            raise last_err or SttError("распознавание не удалось")
+        finally:
+            try:
+                os.remove(pcm_path)
+            except Exception:
+                pass
+
+    def _run(self, pcm_path, rate, timeout, on_device):
+        SpeechRecognizer = jclass("android.speech.SpeechRecognizer")
+        RecognizerIntent = jclass("android.speech.RecognizerIntent")
+        RecognitionListener = jclass("android.speech.RecognitionListener")
+        Intent = jclass("android.content.Intent")
+        PFD = jclass("android.os.ParcelFileDescriptor")
+        File = jclass("java.io.File")
+
+        done = threading.Event()
+        state = {"segments": [], "error": None, "rec": None}
+        ctx = app_context()
+
+        class Listener(dynamic_proxy(RecognitionListener)):
+            def onReadyForSpeech(self, params): pass
+            def onBeginningOfSpeech(self): pass
+            def onRmsChanged(self, rms): pass
+            def onBufferReceived(self, buf): pass
+            def onEndOfSpeech(self): pass
+            def onEvent(self, t, b): pass
+            def onPartialResults(self, b): pass
+            def onLanguageDetection(self, b): pass
+
+            def _take(self, bundle):
+                try:
+                    res = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    if res is not None and res.size() > 0:
+                        s = str(res.get(0)).strip()
+                        if s:
+                            state["segments"].append(s)
+                except Exception:
+                    log(traceback.format_exc())
+
+            def onSegmentResults(self, bundle):
+                self._take(bundle)
+
+            def onEndOfSegmentedSession(self):
+                done.set()
+
+            def onResults(self, bundle):
+                self._take(bundle)
+                done.set()
+
+            def onError(self, code):
+                # 7 = NO_MATCH, 6 = SPEECH_TIMEOUT: finish with what we have.
+                if code in (6, 7) or state["segments"]:
+                    done.set()
+                    return
+                state["error"] = int(code)
+                done.set()
+
+        listener = Listener()
+        lang = self.language
+
+        def start():
+            try:
+                if on_device:
+                    if not SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx):
+                        state["error"] = "on-device распознавание недоступно"
+                        done.set()
+                        return
+                    rec = SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
+                else:
+                    if not SpeechRecognizer.isRecognitionAvailable(ctx):
+                        state["error"] = "нет сервиса распознавания"
+                        done.set()
+                        return
+                    rec = SpeechRecognizer.createSpeechRecognizer(ctx)
+                state["rec"] = rec
+                rec.setRecognitionListener(listener)
+                intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, True)
+                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, False)
+                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, jint(1))
+                pfd = PFD.open(File(pcm_path), PFD.MODE_READ_ONLY)
+                state["pfd"] = pfd
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, jint(1))
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, jint(2))  # PCM_16BIT
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, jint(rate))
+                intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                try:
+                    intent.putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING,
+                                    RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+                except Exception:
+                    pass
+                state["intent"] = intent
+                rec.startListening(intent)
+            except Exception as e:
+                log(traceback.format_exc())
+                state["error"] = str(e)
+                done.set()
+
+        run_on_ui_thread(start)
+        finished = done.wait(timeout)
+
+        def stop():
+            rec = state.get("rec")
+            if rec is not None:
+                try:
+                    if state.get("error") in (12, 13) and on_device:
+                        rec.triggerModelDownload(state["intent"])
+                except Exception:
+                    log(traceback.format_exc())
+                try:
+                    rec.destroy()
+                except Exception:
+                    pass
+            pfd = state.get("pfd")
+            if pfd is not None:
+                try:
+                    pfd.close()
+                except Exception:
+                    pass
+
+        run_on_ui_thread(stop)
+
+        text = " ".join(state["segments"]).strip()
+        if text:
+            return text
+        err = state["error"]
+        if err in (12, 13):
+            raise SttError("языковая модель %s не скачана — запущена загрузка, повторите позже" % lang)
+        if err is not None:
+            raise SttError("ошибка распознавания: %s" % err)
+        if not finished:
+            raise SttError("таймаут распознавания")
+        return ""
+
+
+# --------------------------------------------------------------------------
+# Hooks
+# --------------------------------------------------------------------------
+
+class SendRequestHook(MethodHook):
+    """ConnectionsManager.sendRequest(TLObject, RequestDelegate, ...): answer AI requests locally."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            req = param.args[0]
+            kind = simple_name(req)
+            handler = self.plugin.request_handlers().get(kind)
+            if handler is None:
+                return
+            delegate = param.args[1]
+            ts_delegate = param.args[2]
+            account = 0
+            try:
+                account = int(param.thisObject.currentAccount)
+            except Exception:
+                pass
+            req_id = self.plugin.next_fake_request_id()
+            param.setResult(JInteger.valueOf(req_id))
+            run_bg(self.plugin.serve_request, handler, kind, req, delegate, ts_delegate, account, req_id)
+        except Exception:
+            log(traceback.format_exc())
+
+
+class CancelRequestHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            rid = int(param.args[0])
+            if rid <= -1000000:
+                self.plugin.cancelled.add(rid)
+                param.setResult(None)
+        except Exception:
+            pass
+
+
+class CustomRecognitionHook(MethodHook):
+    """VoiceRecognitionController.isCustomRecognitionEnabled() -> True."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.get_setting("stt_enabled", True):
+            param.setResult(True)
+
+
+class TranscribeLocallyHook(MethodHook):
+    """TranscribeButton.transcribeLocally(MessageObject, RequestDelegate)."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if not self.plugin.get_setting("stt_enabled", True):
+            return
+        try:
+            message_object = param.args[0]
+            delegate = param.args[1]
+            param.setResult(None)
+            run_bg(self.plugin.transcribe_message, message_object, delegate)
+        except Exception:
+            log(traceback.format_exc())
+
+
+class RememberTextHook(MethodHook):
+    """Remember texts that summary requests refer to by message id."""
+
+    def __init__(self, plugin, kind):
+        self.plugin = plugin
+        self.kind = kind
+
+    def before_hooked_method(self, param):
+        try:
+            if self.kind == "pushToSummarize":
+                mo = param.args[0]
+                self.plugin.remember_text(mo.getId(), message_text(mo))
+            elif self.kind == "TranslateAlert3":
+                this = param.thisObject
+                self.plugin.remember_text(this.messageId, str(this.text or ""))
+            elif self.kind == "TranslateAlert2":
+                this = param.thisObject
+                self.plugin.remember_text(this.reqMessageId, str(this.reqText or ""))
+        except Exception:
+            log(traceback.format_exc())
+
+
+def message_text(mo):
+    parts = []
+    try:
+        owner = mo.messageOwner
+        if owner is not None and owner.message:
+            parts.append(str(owner.message))
+        media = owner.media if owner is not None else None
+        webpage = getattr(media, "webpage", None) if media is not None else None
+        if webpage is not None:
+            page = getattr(webpage, "cached_page", None)
+            if page is not None and page.blocks is not None and page.blocks.size() > 0:
+                parts.append(blocks_to_markdown(page.blocks))
+            else:
+                for f in ("title", "description"):
+                    v = getattr(webpage, f, None)
+                    if v:
+                        parts.append(str(v))
+    except Exception:
+        log(traceback.format_exc())
+    if not parts:
+        try:
+            parts.append(str(mo.messageText or ""))
+        except Exception:
+            pass
+    return "\n\n".join(p for p in parts if p).strip()
+
+
+# --------------------------------------------------------------------------
+# Plugin
+# --------------------------------------------------------------------------
+
+class NanoPremiumPlugin(BasePlugin):
+
+    def on_plugin_load(self):
+        self.cancelled = set()
+        self._fake_id = -1000000
+        self._id_lock = threading.Lock()
+        self._texts = {}
+        self._install_hooks()
+        self._install_menu()
+        log("loaded")
+
+    def on_plugin_unload(self):
+        log("unloaded")
+
+    # ---------------- settings ----------------
+
+    def create_settings(self):
+        return [
+            Header(text="Расшифровка голосовых"),
+            Switch(key="stt_enabled", text="Локальная расшифровка", default=True,
+                   subtext="Кнопка «→A» у голосовых и кружков. Android on-device распознаватель, офлайн.",
+                   icon="msg_voice_unmuted"),
+            Selector(key="stt_lang", text="Язык речи", default=0,
+                     items=[name for name, _ in STT_LANGS], icon="msg_language"),
+            Switch(key="stt_ai_punct", text="Причесать текст Gemini Nano", default=False,
+                   subtext="Пунктуация и абзацы после распознавания (медленнее).", icon="msg_photo_text_regular"),
+            Divider(),
+            Header(text="Gemini Nano вместо серверов Telegram"),
+            Switch(key="ai_editor", text="AI-редактор текста", default=True,
+                   subtext="Стили, исправление ошибок, перевод, эмодзи.", icon="msg_edit"),
+            Switch(key="ai_article", text="AI в статьях", default=True,
+                   subtext="«Создать с AI» и AI-редактирование статей (Article).", icon="msg_instantview"),
+            Switch(key="ai_summary", text="Краткие пересказы", default=True,
+                   subtext="Саммари длинных сообщений и постов.", icon="msg_summarize"),
+            Switch(key="menu_items", text="Пункты в меню", default=True,
+                   subtext="«Дописать текст», «AI-ответ», «Кратко (Nano)». Нужен перезапуск плагина.",
+                   icon="msg_list"),
+            Divider(),
+            Text(text="Проверить / скачать Gemini Nano", icon="msg_download", accent=True,
+                 on_click=lambda *_: run_bg(self._check_model)),
+            Divider(text="Всё выполняется на устройстве: ни текст, ни аудио никуда не отправляются."),
+        ]
+
+    def _check_model(self):
+        try:
+            st = Nano.status()
+            if st == 1:
+                show_bulletin("Gemini Nano не скачана — начинаю загрузку (Wi-Fi рекомендуется)")
+                Nano.download()
+            else:
+                show_bulletin("Gemini Nano: " + STATUS_NAMES.get(st, str(st)), error=(st == 0))
+        except Exception as e:
+            log(traceback.format_exc())
+            show_bulletin("Gemini Nano: %s" % e, error=True)
+
+    # ---------------- hooks ----------------
+
+    def _hook(self, class_name, method_name, params, hook):
+        try:
+            m = find_method(class_name, method_name, params)
+            self.hook_method(m, hook)
+            log("hooked %s.%s" % (class_name.split(".")[-1], method_name))
+        except Exception:
+            log("hook failed %s.%s: %s" % (class_name, method_name, traceback.format_exc()))
+
+    def _install_hooks(self):
+        tg = "org.telegram.tgnet."
+        self._hook(tg + "ConnectionsManager", "sendRequest", [
+            tg + "TLObject", tg + "RequestDelegate", tg + "RequestDelegateTimestamp",
+            tg + "QuickAckDelegate", tg + "WriteToSocketDelegate", "int", "int", "int", "boolean",
+        ], SendRequestHook(self))
+        self._hook(tg + "ConnectionsManager", "cancelRequest", ["int", "boolean"], CancelRequestHook(self))
+        self._hook("com.exteragram.messenger.speech.VoiceRecognitionController",
+                   "isCustomRecognitionEnabled", [], CustomRecognitionHook(self))
+        self._hook("org.telegram.ui.Components.TranscribeButton", "transcribeLocally",
+                   ["org.telegram.messenger.MessageObject", tg + "RequestDelegate"], TranscribeLocallyHook(self))
+        self._hook("org.telegram.messenger.TranslateController", "pushToSummarize", None,
+                   RememberTextHook(self, "pushToSummarize"))
+        self._hook("org.telegram.ui.Components.TranslateAlert3", "requestTranslate", [],
+                   RememberTextHook(self, "TranslateAlert3"))
+        self._hook("org.telegram.ui.Components.TranslateAlert2", "translate", [],
+                   RememberTextHook(self, "TranslateAlert2"))
+
+    def next_fake_request_id(self):
+        with self._id_lock:
+            self._fake_id -= 1
+            return self._fake_id
+
+    def remember_text(self, msg_id, text):
+        if text:
+            self._texts[int(msg_id)] = text
+            if len(self._texts) > 50:
+                for k in list(self._texts)[:-50]:
+                    self._texts.pop(k, None)
+
+    def request_handlers(self):
+        h = {}
+        if self.get_setting("ai_editor", True):
+            h["TL_messages_composeMessageWithAI"] = self.handle_compose
+        if self.get_setting("ai_article", True):
+            h["TL_messages_composeRichMessageWithAI"] = self.handle_compose_rich
+        if self.get_setting("ai_summary", True):
+            h["TL_messages_summarizeText"] = self.handle_summarize
+        return h
+
+    def serve_request(self, handler, kind, req, delegate, ts_delegate, account, req_id):
+        response, error = None, None
+        try:
+            response = handler(req, account)
+        except NanoError as e:
+            error = tl_error("AI_LOCAL: %s" % e)
+            show_bulletin("Gemini Nano: %s" % e, error=True)
+        except Exception as e:
+            log(traceback.format_exc())
+            error = tl_error("AI_LOCAL_FAILED")
+            show_bulletin("Gemini Nano: ошибка — %s" % e, error=True)
+        if req_id in self.cancelled:
+            self.cancelled.discard(req_id)
+            return
+        try:
+            if delegate is not None:
+                delegate.run(response, error)
+            elif ts_delegate is not None:
+                ts_delegate.run(response, error, int(time.time() * 1000))
+        except Exception:
+            log(traceback.format_exc())
+
+    # ---------------- request handlers ----------------
+
+    def handle_compose(self, req, account):
+        text = str(req.text.text) if req.text is not None else ""
+        prompt = compose_prompt(text, bool(req.proofread), bool(req.emojify), req.translate_to_lang,
+                                tone_description(account, req.tone))
+        result = Nano.generate(prompt, temperature=0.2 if req.proofread else 0.5)
+        res = jclass("org.telegram.tgnet.TLRPC$TL_composedMessageWithAI")()
+        res.result_text = text_with_entities(result)
+        return res
+
+    def handle_compose_rich(self, req, account):
+        source = blocks_to_markdown(req.text.blocks) if req.text is not None else ""
+        style = tone_description(account, req.tone)
+        edit_flags = bool(req.proofread) or bool(req.emojify) or bool(req.translate_to_lang)
+        if source.strip() and (edit_flags or (style and simple_name(req.tone) != "inputAiComposeToneSingleUse")):
+            prompt = compose_prompt(source, bool(req.proofread), bool(req.emojify), req.translate_to_lang,
+                                    style, rich=True)
+        elif source.strip():
+            prompt = article_prompt(style or "Rewrite and improve this article", source)
+        else:
+            prompt = article_prompt(style or "Write a short article")
+        md = Nano.generate(prompt, temperature=0.6)
+        res = jclass("org.telegram.tgnet.TLRPC$TL_composedRichMessageWithAI")()
+        res.result = markdown_to_rich_message(md)
+        return res
+
+    def handle_summarize(self, req, account):
+        msg_id = int(req.id)
+        text = self._texts.get(msg_id) or self._find_message_text(msg_id)
+        if not text:
+            raise NanoError("не нашёл текст сообщения")
+        summary = Nano.generate(summary_prompt(text, req.to_lang), temperature=0.2)
+        return text_with_entities(summary)
+
+    def _find_message_text(self, msg_id):
+        try:
+            fragment = get_last_fragment()
+            dicts = getattr(fragment, "messagesDict", None)
+            if dicts is not None:
+                for i in range(len(dicts)):
+                    mo = dicts[i].get(msg_id)
+                    if mo is not None:
+                        return message_text(mo)
+        except Exception:
+            log(traceback.format_exc())
+        return None
+
+    # ---------------- transcription ----------------
+
+    def stt_language(self):
+        idx = self.get_setting("stt_lang", 0)
+        try:
+            code = STT_LANGS[int(idx)][1]
+        except Exception:
+            code = None
+        if code:
+            return code
+        lang = app_lang()
+        return DEFAULT_REGION.get(lang, lang)
+
+    def transcribe_message(self, message_object, delegate):
+        Transcribed = jclass("org.telegram.tgnet.TLRPC$TL_messages_transcribedAudio")
+        try:
+            path = str(jclass("com.exteragram.messenger.utils.chats.ChatUtils").getInstance()
+                       .getPathToMessage(message_object) or "")
+            if not path:
+                raise SttError("файл не загружен")
+            pcm, rate = decode_to_pcm16k(path)
+            seconds = len(pcm) / 2.0 / rate
+            text = OnDeviceStt(self.stt_language()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+            if text and self.get_setting("stt_ai_punct", False):
+                try:
+                    text = Nano.generate(
+                        "Add correct punctuation, capitalization and paragraph breaks to this speech "
+                        "transcript. Do not change, add or remove words. Output only the text.\n\n" + text,
+                        temperature=0.1)
+                except Exception:
+                    log(traceback.format_exc())
+            res = Transcribed()
+            res.text = text or "…"
+            res.pending = False
+            res.transcription_id = (int(message_object.getDialogId()) * 31 + int(message_object.getId())) & 0x7FFFFFFFFFFF
+            delegate.run(res, None)
+        except Exception as e:
+            log(traceback.format_exc())
+            show_bulletin("Расшифровка: %s" % e, error=True)
+            try:
+                delegate.run(None, tl_error("RECOGNIZE_FAILED"))
+            except Exception:
+                log(traceback.format_exc())
+
+    # ---------------- menu items ----------------
+
+    def _install_menu(self):
+        if not self.get_setting("menu_items", True):
+            return
+        items = [
+            (MenuItemType.CHAT_ACTION_MENU, "nano_continue", "Дописать текст (Nano)", "msg_photo_text_regular",
+             self._menu_continue),
+            (MenuItemType.MESSAGE_CONTEXT_MENU, "nano_reply", "AI-ответ (Nano)", "msg_reply",
+             self._menu_reply),
+            (MenuItemType.MESSAGE_CONTEXT_MENU, "nano_summary", "Кратко (Nano)", "msg_summarize",
+             self._menu_summary),
+        ]
+        for menu_type, item_id, text, icon, cb in items:
+            try:
+                self.add_menu_item(MenuItemData(menu_type=menu_type, text=text, icon=icon,
+                                                item_id=item_id, on_click=cb))
+            except Exception:
+                log(traceback.format_exc())
+
+    @staticmethod
+    def _ctx_fragment(context):
+        f = None
+        if isinstance(context, dict):
+            f = context.get("fragment")
+        return f or get_last_fragment()
+
+    @staticmethod
+    def _ctx_message(context):
+        if isinstance(context, dict):
+            return context.get("message")
+        return None
+
+    def _enter_view(self, fragment):
+        try:
+            return fragment.getChatActivityEnterView()
+        except Exception:
+            return None
+
+    def _set_field(self, fragment, text):
+        def _do():
+            ev = self._enter_view(fragment)
+            if ev is not None:
+                ev.setFieldText(text)
+        run_on_ui_thread(_do)
+
+    def _menu_continue(self, context):
+        fragment = self._ctx_fragment(context)
+        ev = self._enter_view(fragment)
+        current = str(ev.getFieldText() or "") if ev is not None else ""
+        if not current.strip():
+            show_bulletin("Сначала начните писать сообщение")
+            return
+        show_bulletin("Gemini Nano дописывает…")
+
+        def work():
+            try:
+                cont = Nano.generate(
+                    "Continue the following message naturally in the same language, style and voice. "
+                    "Write 1-3 sentences. Output ONLY the continuation, without repeating the beginning."
+                    "\n\nMessage:\n" + clip(current, 3000),
+                    temperature=0.7, max_tokens=256)
+                sep = "" if current.endswith((" ", "\n")) else " "
+                self._set_field(fragment, current + sep + cont)
+            except Exception as e:
+                log(traceback.format_exc())
+                show_bulletin("Gemini Nano: %s" % e, error=True)
+        run_bg(work)
+
+    def _menu_reply(self, context):
+        fragment = self._ctx_fragment(context)
+        mo = self._ctx_message(context)
+        text = message_text(mo) if mo is not None else ""
+        if not text:
+            show_bulletin("В сообщении нет текста")
+            return
+        show_bulletin("Gemini Nano пишет ответ…")
+
+        def work():
+            try:
+                reply = Nano.generate(
+                    "Write a short, natural reply to this chat message, in the same language as the message. "
+                    "Output only the reply text.\n\nMessage:\n" + clip(text, 3000),
+                    temperature=0.7, max_tokens=200)
+                self._set_field(fragment, reply)
+            except Exception as e:
+                log(traceback.format_exc())
+                show_bulletin("Gemini Nano: %s" % e, error=True)
+        run_bg(work)
+
+    def _menu_summary(self, context):
+        mo = self._ctx_message(context)
+        text = message_text(mo) if mo is not None else ""
+        if len(text) < 80:
+            show_bulletin("Слишком короткий текст для пересказа")
+            return
+        show_bulletin("Gemini Nano читает…")
+
+        def work():
+            try:
+                summary = Nano.generate(summary_prompt(text, app_lang()), temperature=0.2)
+                show_text_dialog("Кратко", summary)
+            except Exception as e:
+                log(traceback.format_exc())
+                show_bulletin("Gemini Nano: %s" % e, error=True)
+        run_bg(work)
