@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 __min_version__ = "11.12.0"
 
 import re
@@ -683,6 +683,70 @@ def decode_to_pcm16k(path):
     return samples.tobytes(), rate
 
 
+def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
+    """Shorten pauses (so the recognizer never endpoints mid-message) and cut into chunks."""
+    from array import array
+    samples = array("h")
+    samples.frombytes(pcm)
+    n = rate * frame_ms // 1000
+    frames = [samples[i:i + n] for i in range(0, len(samples) - n + 1, n)]
+    if not frames:
+        return []
+    try:
+        import audioop
+        energies = [audioop.rms(f.tobytes(), 2) for f in frames]
+    except Exception:
+        energies = [int((sum(x * x for x in f[::4]) / max(1, len(f[::4]))) ** 0.5) for f in frames]
+    ordered = sorted(energies)
+    floor = ordered[len(ordered) // 5]
+    peak = ordered[int(len(ordered) * 0.95)]
+    thr = max(floor * 2.5, floor + (peak - floor) * 0.08, 120)
+    speech = [e > thr for e in energies]
+    # Hangover: keep 3 frames after speech and 2 before it, so word edges survive.
+    voiced = list(speech)
+    for i, sp in enumerate(speech):
+        if sp:
+            for j in range(max(0, i - 2), min(len(speech), i + 4)):
+                voiced[j] = True
+    keep = keep_pause_ms // frame_ms
+    out = []          # list of (frames, is_gap)
+    run = 0
+    for i, f in enumerate(frames):
+        if voiced[i]:
+            run = 0
+            out.append((f, False))
+        else:
+            run += 1
+            if run <= keep:
+                out.append((f, run == keep))
+    if not any(voiced):
+        return []
+    max_frames = int(max_chunk_s * 1000 / frame_ms)
+    chunks, cur, last_gap = [], [], -1
+    for f, is_gap in out:
+        cur.append(f)
+        if is_gap:
+            last_gap = len(cur)
+        if len(cur) >= max_frames:
+            cut = last_gap if last_gap > max_frames // 3 else len(cur)
+            chunks.append(cur[:cut])
+            cur = cur[cut:]
+            last_gap = -1
+    if cur:
+        chunks.append(cur)
+    result = []
+    pad = array("h", [0] * (rate // 5))
+    for c in chunks:
+        if len(c) * frame_ms < 300:
+            continue
+        a = array("h")
+        for f in c:
+            a.extend(f)
+        a.extend(pad)
+        result.append(a.tobytes())
+    return result
+
+
 class OnDeviceStt:
     """Runs android.speech.SpeechRecognizer over a PCM file and returns text."""
 
@@ -690,20 +754,40 @@ class OnDeviceStt:
         self.language = language
 
     def transcribe(self, pcm, rate, timeout):
+        """Recognize long audio: squeeze pauses, cut into <=20 s chunks, recognize each."""
+        chunks = split_speech(pcm, rate)
+        log("stt: %.1fs audio -> %d chunk(s): %s" % (
+            len(pcm) / 2.0 / rate, len(chunks), ", ".join("%.1fs" % (len(c) / 2.0 / rate) for c in chunks)))
+        if not chunks:
+            return ""
+        engine = None
+        texts = []
+        for chunk in chunks:
+            order = (engine,) if engine is not None else (True, False)
+            last_err = None
+            for on_device in order:
+                try:
+                    texts.append(self._run_chunk(chunk, rate, on_device))
+                    engine = on_device
+                    last_err = None
+                    break
+                except SttError as e:
+                    last_err = e
+                    log("STT (%s) failed: %s" % ("on-device" if on_device else "service", e))
+            if last_err is not None:
+                if texts:
+                    break
+                raise last_err
+        return " ".join(t for t in texts if t).strip()
+
+    def _run_chunk(self, pcm, rate, on_device):
         import os
         cache = app_context().getCacheDir().getAbsolutePath()
         pcm_path = os.path.join(cache, "nano_stt_%d.pcm" % int(time.time() * 1000))
         with open(pcm_path, "wb") as f:
             f.write(pcm)
         try:
-            last_err = None
-            for on_device in (True, False):
-                try:
-                    return self._run(pcm_path, rate, timeout, on_device)
-                except SttError as e:
-                    last_err = e
-                    log("STT (%s) failed: %s" % ("on-device" if on_device else "service", e))
-            raise last_err or SttError("распознавание не удалось")
+            return self._run(pcm_path, rate, 30 + len(pcm) / 2.0 / rate * 2, on_device)
         finally:
             try:
                 os.remove(pcm_path)
