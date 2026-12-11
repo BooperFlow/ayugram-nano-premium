@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 __min_version__ = "11.12.0"
 
 import re
@@ -1160,8 +1160,11 @@ class NanoPremiumPlugin(BasePlugin):
 
     def serve_request(self, handler, kind, req, delegate, ts_delegate, account, req_id):
         response, error = None, None
+        t0 = time.time()
+        log("serving %s locally" % kind)
         try:
             response = handler(req, account)
+            log("served %s in %.1fs" % (kind, time.time() - t0))
         except NanoError as e:
             error = tl_error("AI_LOCAL: %s" % e)
             show_bulletin("Gemini Nano: %s" % e, error=True)
