@@ -18,7 +18,7 @@ __id__ = "nano_premium"
 __name__ = "Nano Premium"
 __description__ = "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов."
 __author__ = "BooperFlow"
-__version__ = "1.0.10"
+__version__ = "1.0.11"
 __min_version__ = "11.12.0"
 
 import re
@@ -681,7 +681,7 @@ def decode_to_pcm16k(path):
     return samples.tobytes(), rate
 
 
-def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
+def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0, squeeze=True):
     """Shorten pauses (so the recognizer never endpoints mid-message) and cut into chunks."""
     from array import array
     samples = array("h")
@@ -707,6 +707,8 @@ def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
             for j in range(max(0, i - 2), min(len(speech), i + 4)):
                 voiced[j] = True
     keep = keep_pause_ms // frame_ms
+    if not squeeze:
+        keep = 10 ** 9   # keep every pause as is; still cut chunks at pauses
     out = []          # list of (frames, is_gap)
     run = 0
     for i, f in enumerate(frames):
@@ -716,7 +718,7 @@ def split_speech(pcm, rate, frame_ms=20, keep_pause_ms=160, max_chunk_s=20.0):
         else:
             run += 1
             if run <= keep:
-                out.append((f, run == keep))
+                out.append((f, run == min(keep, 8)))
     if not any(voiced):
         return []
     max_frames = int(max_chunk_s * 1000 / frame_ms)
@@ -776,13 +778,14 @@ def feed_pcm(write_pfd, pcm, rate, speed, state):
 class OnDeviceStt:
     """Runs android.speech.SpeechRecognizer over a PCM file and returns text."""
 
-    def __init__(self, language, speed=STT_FEED_SPEED):
+    def __init__(self, language, speed=STT_FEED_SPEED, squeeze=False):
         self.language = language
         self.speed = speed
+        self.squeeze = squeeze
 
     def transcribe(self, pcm, rate, timeout):
         """Recognize long audio: squeeze pauses, cut into <=20 s chunks, recognize each."""
-        chunks = split_speech(pcm, rate)
+        chunks = split_speech(pcm, rate, squeeze=self.squeeze)
         log("stt: %.1fs audio -> %d chunk(s): %s" % (
             len(pcm) / 2.0 / rate, len(chunks), ", ".join("%.1fs" % (len(c) / 2.0 / rate) for c in chunks)))
         if not chunks:
@@ -1101,6 +1104,8 @@ class NanoPremiumPlugin(BasePlugin):
                      items=[name for name, _ in STT_LANGS], icon="msg_language"),
             Selector(key="stt_speed", text="Скорость распознавания", default=1,
                      items=[name for name, _ in STT_SPEEDS], icon="msg_speed"),
+            Switch(key="stt_squeeze", text="Сжимать паузы", default=False,
+                   subtext="Быстрее, но может срезать тихие слоги.", icon="msg_speed"),
             Switch(key="stt_ai_punct", text="Доработка текста Gemini Nano", default=True,
                    subtext="После STT Nano расставляет пунктуацию и абзацы. Если Nano недоступна — остаётся текст STT.",
                    icon="msg_photo_text_regular"),
@@ -1281,6 +1286,7 @@ class NanoPremiumPlugin(BasePlugin):
             return text
         try:
             t0 = time.time()
+            log("raw STT: " + text)
             fixed = Nano.generate(
                 "This is an automatic speech-to-text transcript of a voice message. Add correct punctuation "
                 "and capitalization, split it into paragraphs, and fix only obvious recognition mistakes. "
@@ -1289,7 +1295,7 @@ class NanoPremiumPlugin(BasePlugin):
                 temperature=0.1)
             # Guard against the model rewriting or truncating the message.
             if fixed and 0.6 * len(text) <= len(fixed) <= 1.6 * len(text) + 40:
-                log("nano polish ok in %.1fs" % (time.time() - t0))
+                log("nano polish ok in %.1fs: %s" % (time.time() - t0, fixed))
                 return fixed
             log("nano polish rejected (%d -> %d chars)" % (len(text), len(fixed or "")))
         except Exception as e:
@@ -1305,7 +1311,7 @@ class NanoPremiumPlugin(BasePlugin):
                 raise SttError("файл не загружен")
             pcm, rate = decode_to_pcm16k(path)
             seconds = len(pcm) / 2.0 / rate
-            text = OnDeviceStt(self.stt_language(), self.stt_speed()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+            text = OnDeviceStt(self.stt_language(), self.stt_speed(), self.get_setting("stt_squeeze", False)).transcribe(pcm, rate, timeout=60 + seconds * 2)
             text = self.polish_transcript(text)
             res = Transcribed()
             res.text = text or "…"
@@ -1445,7 +1451,7 @@ class NanoPremiumPlugin(BasePlugin):
                 t0 = time.time()
                 pcm, rate = decode_to_pcm16k(path)
                 seconds = len(pcm) / 2.0 / rate
-                text = OnDeviceStt(self.stt_language(), self.stt_speed()).transcribe(pcm, rate, timeout=60 + seconds * 2)
+                text = OnDeviceStt(self.stt_language(), self.stt_speed(), self.get_setting("stt_squeeze", False)).transcribe(pcm, rate, timeout=60 + seconds * 2)
                 text = self.polish_transcript(text)
                 log("menu transcribe: %.1fs audio -> %d chars in %.1fs" % (seconds, len(text), time.time() - t0))
                 show_text_dialog("Расшифровка", text or "Речь не распознана")

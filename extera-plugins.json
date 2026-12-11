@@ -6,14 +6,14 @@
     {
       "id": "nano_premium",
       "name": "Nano Premium",
-      "version": "1.0.10",
+      "version": "1.0.11",
       "description": "Расшифровка голосовых, AI-редактор, статьи и краткие пересказы локально на Gemini Nano — без Premium и без серверов.",
       "author": "BooperFlow",
       "file": "plugins/nano_premium.plugin",
-      "sha256": "f3a7fefa55e95202769f061c03005171bc574d26e8a5a660a0db0835aed5618c",
-      "size": 57165,
+      "sha256": "7ab7646c7621ac80a2176eee1db2c06c128ed7aca435a9c6c757e21b0744b633",
+      "size": 57686,
       "category": "ai",
-      "updated_at": "2026-12-11T16:05:55Z"
+      "updated_at": "2026-12-11T16:19:41Z"
     }
   ]
 }
