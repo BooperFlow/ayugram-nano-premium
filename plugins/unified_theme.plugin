@@ -1,0 +1,434 @@
+"""
+Unified Theme — makes the current Telegram theme consistent and readable.
+
+* Readability: finds icons/text that blend into their background (contrast
+  below WCAG 3:1) and recolors them. Typical case: themes made before the new
+  "glass" UI leave glass_defaultIcon dark (#1A1D21) on a dark background, so
+  the header back / menu / search buttons are invisible.
+* One accent: accent-type elements whose hue clashes with the theme accent
+  (e.g. a blue compose button in a pink theme) are switched to the accent.
+* Recomputed when the theme changes; original colors are restored when the
+  plugin is disabled. Only in-memory theme colors are touched: theme files
+  are not modified. No network, no account access.
+"""
+
+__id__ = "unified_theme"
+__name__ = "Unified Theme"
+__description__ = "Единый стиль для текущей темы: плохо видимые кнопки и иконки (например, «назад» и «поиск» в шапке) становятся читаемыми, синие элементы перекрашиваются в акцент темы. Тема не меняется — при отключении всё возвращается."
+__author__ = "BooperFlow"
+__version__ = "1.0.0"
+__min_version__ = "11.12.0"
+__category__ = "appearance"
+
+import colorsys
+import threading
+import traceback
+
+from java import jclass, jint
+from base_plugin import BasePlugin, MethodHook
+from android_utils import log as _sdk_log, run_on_ui_thread
+from ui.settings import Header, Switch, Selector, Text, Divider
+
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:  # pragma: no cover
+    BulletinHelper = None
+
+
+def log(msg):
+    msg = str(msg)
+    try:
+        _sdk_log("[UnifiedTheme] " + msg)
+    except Exception:
+        pass
+    try:
+        jclass("android.util.Log").i("UnifiedTheme", msg[:3500])
+    except Exception:
+        pass
+
+
+def toast(text):
+    def _show():
+        try:
+            if BulletinHelper is not None:
+                BulletinHelper.show_info(text)
+        except Exception:
+            pass
+    run_on_ui_thread(_show)
+
+
+# ------------------------------------------------------------- color math
+
+def u32(c):
+    return int(c) & 0xFFFFFFFF
+
+
+def s32(c):
+    c = u32(c)
+    return c - 0x100000000 if c >= 0x80000000 else c
+
+
+def argb(c):
+    c = u32(c)
+    return (c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255
+
+
+def pack(a, r, g, b):
+    return ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+
+
+def blend_over(fg, bg):
+    """fg composited over an opaque bg."""
+    fa, fr, fgc, fb = argb(fg)
+    _, br, bgc, bb = argb(bg)
+    k = fa / 255.0
+    return pack(255, round(fr * k + br * (1 - k)), round(fgc * k + bgc * (1 - k)), round(fb * k + bb * (1 - k)))
+
+
+def luminance(c):
+    _, r, g, b = argb(c)
+
+    def ch(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def contrast(fg, bg):
+    l1, l2 = luminance(fg), luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def hls(c):
+    _, r, g, b = argb(c)
+    return colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+
+
+def from_hls(h, l, s, alpha=255):
+    r, g, b = colorsys.hls_to_rgb(h, max(0.0, min(1.0, l)), max(0.0, min(1.0, s)))
+    return pack(alpha, round(r * 255), round(g * 255), round(b * 255))
+
+
+def hue_distance(a, b):
+    d = abs(a - b) % 1.0
+    return min(d, 1.0 - d) * 360.0
+
+
+def with_alpha(c, alpha):
+    return (u32(c) & 0x00FFFFFF) | ((alpha & 255) << 24)
+
+
+def readable(color, bg, minimum=3.0):
+    """Shift the lightness of `color` (same hue) until it reaches `minimum` contrast on bg."""
+    color = with_alpha(color, 255)
+    if contrast(color, bg) >= minimum:
+        return color
+    h, l, s = hls(color)
+    go_up = luminance(bg) < 0.4
+    for i in range(1, 21):
+        nl = l + (i * 0.05 if go_up else -i * 0.05)
+        cand = from_hls(h, nl, s)
+        if contrast(cand, bg) >= minimum:
+            return cand
+    return 0xFFFFFFFF if go_up else 0xFF000000
+
+
+def hexc(c):
+    return "#%08X" % u32(c)
+
+
+# ------------------------------------------------------------- what to fix
+
+# (foreground key, background key, kind) — kind "icon" gets the accent, "text" a neutral color
+CONTRAST_PAIRS = [
+    ("glass_defaultIcon", "windowBackgroundWhite", "icon"),
+    ("glass_defaultText", "windowBackgroundWhite", "text"),
+    ("actionBarDefaultIcon", "actionBarDefault", "icon"),
+    ("actionBarDefaultTitle", "actionBarDefault", "text"),
+    ("actionBarDefaultSubtitle", "actionBarDefault", "text"),
+    ("actionBarDefaultArchivedIcon", "actionBarDefaultArchived", "icon"),
+    ("actionBarActionModeDefaultIcon", "actionBarActionModeDefault", "icon"),
+    ("actionBarDefaultSubmenuItemIcon", "actionBarDefaultSubmenuBackground", "icon"),
+    ("actionBarDefaultSubmenuItem", "actionBarDefaultSubmenuBackground", "text"),
+    ("chat_messagePanelIcons", "chat_messagePanelBackground", "icon"),
+    ("chat_messagePanelText", "chat_messagePanelBackground", "text"),
+    ("chat_messagePanelHint", "chat_messagePanelBackground", "hint"),
+    ("chat_goDownButtonIcon", "chat_goDownButton", "icon"),
+    ("chat_searchPanelIcons", "windowBackgroundWhite", "icon"),
+    ("chat_emojiPanelIcon", "chat_emojiPanelBackground", "icon"),
+    ("windowBackgroundWhiteGrayIcon", "windowBackgroundWhite", "icon"),
+    ("windowBackgroundWhiteBlackText", "windowBackgroundWhite", "text"),
+    ("windowBackgroundWhiteGrayText2", "windowBackgroundWhite", "hint"),
+    ("dialogIcon", "dialogBackground", "icon"),
+    ("dialogTextBlack", "dialogBackground", "text"),
+    ("dialogButton", "dialogBackground", "icon"),
+    ("chats_menuItemIcon", "chats_menuBackground", "icon"),
+    ("chats_menuItemText", "chats_menuBackground", "text"),
+    ("chats_name", "windowBackgroundWhite", "text"),
+    ("chats_message", "windowBackgroundWhite", "hint"),
+    ("chats_actionIcon", "chats_actionBackground", "on_accent"),
+    ("glass_tabSelectedText", "glass_tabSelected", "text"),
+]
+
+# Elements that are "the accent" in Telegram's design.
+ACCENT_KEYS = [
+    "chats_actionBackground", "windowBackgroundWhiteBlueText", "windowBackgroundWhiteBlueText2",
+    "windowBackgroundWhiteBlueText4", "windowBackgroundWhiteBlueButton", "windowBackgroundWhiteBlueIcon",
+    "windowBackgroundWhiteBlueHeader", "windowBackgroundWhiteLinkText", "windowBackgroundWhiteValueText",
+    "dialogTextLink", "dialogButton", "dialogFloatingButton", "dialogTextBlue", "dialogTextBlue2",
+    "switchTrackChecked", "switch2TrackChecked", "checkboxSquareBackground", "checkbox",
+    "radioBackgroundChecked", "dialogRadioBackgroundChecked", "featuredStickers_addButton",
+    "progressCircle", "chats_menuItemCheck", "chat_goDownButtonCounterBackground",
+    "chats_tabUnreadActiveBackground", "profile_tabSelectedText", "profile_tabSelectedLine",
+    "chat_messagePanelSend", "chat_messagePanelVoiceBackground", "glass_tabSelectedText",
+]
+ACCENT_PRESSED = {"chats_actionPressedBackground": "chats_actionBackground",
+                  "dialogFloatingButtonPressed": "dialogFloatingButton"}
+
+ACCENT_SOURCES = ["chat_messagePanelSend", "chats_menuItemIcon", "glass_tabSelectedText",
+                  "chats_tabUnreadActiveBackground", "chat_outBubble", "windowBackgroundWhiteBlueText"]
+
+ICON_MODES = [("Цвет акцента", "accent"), ("Как текст заголовка", "text")]
+
+
+# ------------------------------------------------------------- engine
+
+class Engine:
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.T = jclass("org.telegram.ui.ActionBar.Theme")
+        self.original = {}   # key name -> original theme color (u32)
+        self.applied = {}    # key name -> color we set (u32)
+        self.busy = False
+        self.lock = threading.RLock()
+
+    def kid(self, name):
+        try:
+            return int(getattr(self.T, "key_" + name))
+        except Exception:
+            return None
+
+    def raw(self, name):
+        k = self.kid(name)
+        return None if k is None else u32(self.T.getColor(jint(k)))
+
+    def orig(self, name):
+        """Theme's own value (not ours) for a key."""
+        if name in self.original:
+            return self.original[name]
+        return self.raw(name)
+
+    def capture(self):
+        """Remember theme values; detect a theme change (values differ from what we set)."""
+        names = set(a for a, _, _ in CONTRAST_PAIRS) | set(b for _, b, _ in CONTRAST_PAIRS) \
+            | set(ACCENT_KEYS) | set(ACCENT_PRESSED) | set(ACCENT_SOURCES)
+        for n in names:
+            cur = self.raw(n)
+            if cur is None:
+                continue
+            if n in self.applied and cur == self.applied[n]:
+                continue          # still ours: keep the stored original
+            self.original[n] = cur
+            self.applied.pop(n, None)
+
+    def accent(self):
+        for n in ACCENT_SOURCES:
+            c = self.orig(n)
+            if c is None:
+                continue
+            _, l, s = hls(c)
+            if s >= 0.3 and 0.2 <= l <= 0.85:
+                return with_alpha(c, 255), n
+        return 0xFF5EA7E8, "default"
+
+    def background(self, name):
+        bg = self.orig(name)
+        base = self.orig("windowBackgroundWhite") or 0xFF000000
+        if bg is None:
+            return with_alpha(base, 255)
+        if argb(bg)[0] < 0xF0:        # translucent (glass): judge against the window background
+            return blend_over(bg, with_alpha(base, 255))
+        return bg
+
+    def plan(self):
+        p = self.plugin
+        fix_contrast = p.get_setting("fix_contrast", True)
+        unify = p.get_setting("unify_accent", True)
+        icon_mode = ICON_MODES[int(p.get_setting("icon_mode", 0))][1]
+        accent, source = self.accent()
+        changes = {}
+        ah = hls(accent)[0]
+
+        if unify:
+            for n in ACCENT_KEYS:
+                c = self.orig(n)
+                if c is None:
+                    continue
+                h, l, s = hls(c)
+                if s < 0.3 or hue_distance(h, ah) < 35:
+                    continue
+                changes[n] = with_alpha(accent, argb(c)[0])
+            for n, base in ACCENT_PRESSED.items():
+                if base in changes and self.orig(n) is not None:
+                    h, l, s = hls(changes[base])
+                    changes[n] = from_hls(h, l - 0.08, s, argb(self.orig(n))[0])
+
+        if fix_contrast:
+            for fg, bgk, kind in CONTRAST_PAIRS:
+                c = changes.get(fg, self.orig(fg))
+                if c is None:
+                    continue
+                bg = changes.get(bgk) or self.background(bgk)
+                bg = with_alpha(bg, 255)
+                need = 2.2 if kind == "hint" else 3.0
+                if contrast(blend_over(c, bg), bg) >= need:
+                    continue
+                if kind == "on_accent":
+                    new = 0xFFFFFFFF if contrast(0xFFFFFFFF, bg) >= 2.0 else 0xFF000000
+                elif kind == "icon":
+                    if icon_mode == "text":
+                        base = self.orig("actionBarDefaultTitle") or 0xFFFFFFFF
+                        new = readable(base, bg)
+                    else:
+                        new = readable(accent, bg)
+                elif kind == "hint":
+                    new = readable(self.orig("windowBackgroundWhiteGrayText") or 0xFF8E8E93, bg, need)
+                else:
+                    new = readable(self.orig("windowBackgroundWhiteBlackText") or 0xFFFFFFFF, bg)
+                if u32(new) != u32(self.orig(fg) or 0):
+                    changes[fg] = new
+        return changes, accent, source
+
+    # ---- apply / restore
+    def set_color(self, name, color):
+        k = self.kid(name)
+        if k is not None:
+            self.T.setColor(jint(k), jint(s32(color)), False)
+
+    def refresh(self):
+        T = self.T
+        self.busy = True
+        try:
+            for fn in ("applyCommonTheme", "applyDialogsTheme", "applyProfileTheme"):
+                try:
+                    getattr(T, fn)()
+                except Exception:
+                    pass
+            try:
+                T.refreshThemeColors(False, True)
+            except Exception:
+                try:
+                    T.refreshThemeColors()
+                except Exception:
+                    log("refreshThemeColors: " + traceback.format_exc())
+        finally:
+            self.busy = False
+        try:
+            launch = jclass("org.telegram.ui.LaunchActivity").instance
+            if launch is not None:
+                launch.getActionBarLayout().rebuildFragments(jint(0))
+        except Exception:
+            log("rebuild: " + traceback.format_exc())
+
+    def apply(self, rebuild=True):
+        with self.lock:
+            self.capture()
+            changes, accent, source = self.plan()
+            # undo keys we changed before but no longer want to
+            for n in list(self.applied):
+                if n not in changes:
+                    self.set_color(n, self.original.get(n, self.applied[n]))
+                    self.applied.pop(n, None)
+            for n, c in changes.items():
+                self.set_color(n, c)
+                self.applied[n] = u32(c)
+            log("accent %s (from %s); changed %d keys: %s" % (
+                hexc(accent), source, len(changes),
+                ", ".join("%s %s->%s" % (n, hexc(self.original.get(n, 0)), hexc(c)) for n, c in sorted(changes.items()))))
+            if rebuild:
+                self.refresh()
+            return len(changes), accent
+
+    def restore(self):
+        with self.lock:
+            for n in list(self.applied):
+                if n in self.original:
+                    self.set_color(n, self.original[n])
+            self.applied.clear()
+            log("restored original theme colors")
+            self.refresh()
+
+
+class ApplyCommonThemeHook(MethodHook):
+    """Theme.applyCommonTheme() runs on every theme switch: recompute after it."""
+
+    def __init__(self, engine):
+        self.engine = engine
+
+    def after_hooked_method(self, param):
+        if self.engine.busy:
+            return
+        try:
+            self.engine.apply(rebuild=False)
+            self.engine.busy = True
+            try:
+                jclass("org.telegram.ui.ActionBar.Theme").applyCommonTheme()
+            finally:
+                self.engine.busy = False
+        except Exception:
+            log("reapply after theme change: " + traceback.format_exc())
+
+
+class UnifiedThemePlugin(BasePlugin):
+
+    def on_plugin_load(self):
+        self.engine = Engine(self)
+        try:
+            m = jclass("java.lang.Class").forName(
+                "org.telegram.ui.ActionBar.Theme", False,
+                jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getClassLoader()
+            ).getDeclaredMethod("applyCommonTheme")
+            self.hook_method(m, ApplyCommonThemeHook(self.engine))
+        except Exception:
+            log("hook applyCommonTheme failed: " + traceback.format_exc())
+        self.reapply(silent=True)
+
+    def on_plugin_unload(self):
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            run_on_ui_thread(eng.restore)
+
+    def reapply(self, silent=False):
+        def _do():
+            try:
+                n, accent = self.engine.apply()
+                if not silent:
+                    toast("Единый стиль: изменено элементов — %d" % n)
+            except Exception:
+                log("apply failed: " + traceback.format_exc())
+                toast("Unified Theme: ошибка, подробности в логе")
+        run_on_ui_thread(_do)
+
+    def create_settings(self):
+        accent = "—"
+        try:
+            accent = "#%06X" % (self.engine.accent()[0] & 0xFFFFFF)
+        except Exception:
+            pass
+        return [
+            Header(text="Единый стиль темы"),
+            Switch(key="fix_contrast", text="Исправлять плохо видимое", default=True,
+                   subtext="Кнопки, иконки и текст, которые сливаются с фоном.",
+                   icon="msg_photo_text_regular", on_change=lambda v: self.reapply()),
+            Switch(key="unify_accent", text="Один акцентный цвет", default=True,
+                   subtext="Кнопки, ссылки и переключатели — в цвет акцента темы.",
+                   icon="msg_palette", on_change=lambda v: self.reapply()),
+            Selector(key="icon_mode", text="Иконки, которые были не видны", default=0,
+                     items=[n for n, _ in ICON_MODES], icon="msg_customize",
+                     on_change=lambda v: self.reapply()),
+            Text(text="Применить заново", icon="msg_retry", accent=True,
+                 on_click=lambda *_: self.reapply()),
+            Divider(text="Акцент темы: %s. Файл темы не меняется: при отключении плагина "
+                         "цвета возвращаются." % accent),
+        ]
